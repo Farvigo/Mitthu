@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Monitor RODE Wireless GO II RX PipeWire audio level and toggle ~/.local/bin/dictate on TX mute/unmute."""
+import argparse
+import math
+import os
+import re
+import signal
+import statistics
+import struct
+import subprocess
+import sys
+import time
+
+RATE = 48000
+CHANNELS = 2
+CHUNK_MS = 50
+FRAMES_PER_CHUNK = RATE * CHUNK_MS // 1000  # 2400 frames
+CHUNK_BYTES = FRAMES_PER_CHUNK * CHANNELS * 4  # f32 stereo = 19200 bytes
+WARMUP_CHUNKS = 10  # 0.5s
+NODE_RE = re.compile(r"^(alsa_input\..*Wireless_GO_II_RX.*):capture_FL$")
+WATCH_NODE_NAME = "rode-dictate-watch"
+IGNORED_CONSUMER_PREFIXES = (f"{WATCH_NODE_NAME}:", "dictate-engine-rec:", "pw-record:")
+
+HOME = os.path.expanduser("~")
+CONF_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "mitthu", "rode.conf")
+DICTATE_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dictate")
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu")
+LOG_PATH = os.path.join(RUNTIME_DIR, "rode.log")
+PID_PATH = os.path.join(RUNTIME_DIR, "rec.pid")
+
+DEFAULTS = {
+    "UNMUTE_DB": -105.0,
+    "MUTE_DB": -115.0,
+    "UNMUTE_FRAMES": 3,
+    "MUTE_FRAMES": 4,
+}
+
+running = True
+current_proc = None
+
+
+def handle_signal(signum, frame):
+    global running, current_proc
+    running = False
+    if current_proc is not None and current_proc.poll() is None:
+        try:
+            current_proc.terminate()
+        except OSError:
+            pass
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if os.path.isfile(CONF_PATH):
+        try:
+            with open(CONF_PATH, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k in ("UNMUTE_DB", "MUTE_DB"):
+                        cfg[k] = float(v)
+                    elif k in ("UNMUTE_FRAMES", "MUTE_FRAMES"):
+                        cfg[k] = int(v)
+        except Exception as exc:
+            log(f"config error in {CONF_PATH}: {type(exc).__name__}; using defaults")
+    return cfg
+
+
+def log(msg, debug=False):
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    if debug:
+        print(line, flush=True)
+    else:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+def find_rode_node():
+    try:
+        out = subprocess.check_output(
+            ["pw-link", "-o"], stderr=subprocess.DEVNULL, text=True, timeout=5
+        )
+    except Exception:
+        return None
+    for line in out.splitlines():
+        m = NODE_RE.match(line.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def parse_other_consumers(pw_link_output, node=None):
+    """Return sorted list of non-ignored consumer port names linked from any alsa_input capture port."""
+    consumers = set()
+    active_port = None
+    for raw in pw_link_output.splitlines():
+        if not raw.strip():
+            continue
+        if not raw[0].isspace():
+            active_port = raw.strip()
+            continue
+        is_mic = bool(active_port and active_port.startswith("alsa_input.") and ":capture_" in active_port)
+        if node and active_port in (f"{node}:capture_FL", f"{node}:capture_FR"):
+            is_mic = True
+        if is_mic:
+            stripped = raw.strip()
+            if stripped.startswith("|->"):
+                dest = stripped[3:].strip()
+                if dest and not dest.startswith(IGNORED_CONSUMER_PREFIXES):
+                    consumers.add(dest)
+    return sorted(consumers)
+
+
+def other_consumers(node=None):
+    try:
+        out = subprocess.check_output(
+            ["pw-link", "-l"], stderr=subprocess.DEVNULL, text=True, timeout=5
+        )
+    except Exception:
+        return []
+    return parse_other_consumers(out, node)
+
+
+def is_linked_to_node(node):
+    """Verify rode-dictate-watch:input_FL is actually linked to <node>:capture_FL."""
+    try:
+        out = subprocess.check_output(
+            ["pw-link", "-l"], stderr=subprocess.DEVNULL, text=True, timeout=5
+        )
+    except Exception:
+        return False
+    target_src = f"{node}:capture_FL"
+    watch_dst = f"{WATCH_NODE_NAME}:input_FL"
+    active_port = None
+    for raw in out.splitlines():
+        if not raw.strip():
+            continue
+        if not raw[0].isspace():
+            active_port = raw.strip()
+            continue
+        if active_port == target_src and raw.strip() == f"|-> {watch_dst}":
+            return True
+    return False
+
+
+def is_dictate_recording():
+    if not os.path.isfile(PID_PATH):
+        return False
+    try:
+        with open(PID_PATH, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, ProcessLookupError, OSError):
+        return False
+
+
+def trigger_dictate(node, debug=False):
+    env = os.environ.copy()
+    env["DICTATE_TARGET"] = node
+    try:
+        subprocess.Popen([DICTATE_BIN], env=env, close_fds=True)
+    except Exception as exc:
+        log(f"failed to launch dictate: {type(exc).__name__}", debug=debug)
+
+
+def cancel_dictate(debug=False):
+    if not os.path.isfile(PID_PATH):
+        return False
+    try:
+        with open(PID_PATH, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, signal.SIGUSR2)
+        return True
+    except (ValueError, ProcessLookupError, OSError) as exc:
+        log(f"cancel_dictate failed: {type(exc).__name__}", debug=debug)
+        return False
+
+
+def read_exact(stream, size):
+    buf = bytearray()
+    while len(buf) < size and running:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    if len(buf) < size:
+        return None
+    return bytes(buf)
+
+
+def chunk_db(data):
+    vals = struct.unpack(f"<{len(data) // 4}f", data)
+    left = vals[0::2]
+    right = vals[1::2]
+    sum_l = 0.0
+    sum_r = 0.0
+    for x in left:
+        sum_l += x * x
+    for x in right:
+        sum_r += x * x
+    rms_l = math.sqrt(sum_l / len(left))
+    rms_r = math.sqrt(sum_r / len(right))
+    db_l = 20.0 * math.log10(rms_l) if rms_l > 0.0 else -140.0
+    db_r = 20.0 * math.log10(rms_r) if rms_r > 0.0 else -140.0
+    return max(db_l, db_r), db_l, db_r
+
+
+def monitor_node(node, cfg, debug=False):
+    global current_proc
+    unmute_db = cfg["UNMUTE_DB"]
+    mute_db = cfg["MUTE_DB"]
+    unmute_frames = cfg["UNMUTE_FRAMES"]
+    mute_frames = cfg["MUTE_FRAMES"]
+    midpoint = (unmute_db + mute_db) / 2.0
+
+    cmd = [
+        "pw-cat",
+        "--record",
+        "--raw",
+        "--properties",
+        f"node.name={WATCH_NODE_NAME}",
+        "--target",
+        node,
+        "--rate",
+        str(RATE),
+        "--channels",
+        str(CHANNELS),
+        "--format",
+        "f32",
+        "-",
+    ]
+    log(
+        f"attached node={node} unmute>{unmute_db}dB({unmute_frames}) mute<{mute_db}dB({mute_frames})",
+        debug=debug,
+    )
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    current_proc = proc
+
+    warmup = []
+    state = None
+    hi_count = 0
+    lo_count = 0
+    last_start_ts = 0.0
+    started_by_us = False
+    consumer_tick = 0
+    debug_tick = 0
+
+    try:
+        while running:
+            data = read_exact(proc.stdout, CHUNK_BYTES)
+            if data is None:
+                break
+            db, db_l, db_r = chunk_db(data)
+
+            if state is None:
+                warmup.append(db)
+                if len(warmup) >= WARMUP_CHUNKS:
+                    if not is_linked_to_node(node):
+                        log(f"wrong PipeWire target (not linked to {node}); retrying", debug=debug)
+                        break
+                    med = statistics.median(warmup)
+                    state = "unmuted" if med > midpoint else "muted"
+                    log(f"ready state={state} median_db={med:.1f}", debug=debug)
+                continue
+
+            if debug:
+                debug_tick += 1
+                if debug_tick % 4 == 0:  # every 200ms
+                    print(
+                        f"  db={db:6.1f} (L={db_l:6.1f} R={db_r:6.1f}) state={state}",
+                        flush=True,
+                    )
+
+            if state == "muted":
+                if db > unmute_db:
+                    hi_count += 1
+                    lo_count = 0
+                    if hi_count >= unmute_frames:
+                        if not is_linked_to_node(node):
+                            log(f"link lost to {node}; detaching", debug=debug)
+                            break
+                        state = "unmuted"
+                        hi_count = 0
+                        log(f"transition muted->unmuted db={db:.1f}", debug=debug)
+                        if debug:
+                            continue
+                        busy = other_consumers(node)
+                        if busy:
+                            log(
+                                f"skipped start (other app using mic: {', '.join(busy)})",
+                                debug=debug,
+                            )
+                            continue
+                        if not is_dictate_recording():
+                            log("trigger start mitthu", debug=debug)
+                            trigger_dictate(node, debug=debug)
+                            last_start_ts = time.monotonic()
+                            started_by_us = True
+                            consumer_tick = 0
+                        else:
+                            log("already recording; not restarting", debug=debug)
+                else:
+                    hi_count = 0
+            else:  # unmuted
+                if started_by_us and not debug:
+                    consumer_tick += 1
+                    if consumer_tick % 5 == 0:
+                        if is_dictate_recording():
+                            busy = other_consumers(node)
+                            if busy:
+                                log(
+                                    f"cancelling mitthu (other app started mic capture: {', '.join(busy)})",
+                                    debug=debug,
+                                )
+                                cancel_dictate(debug=debug)
+                                started_by_us = False
+                        else:
+                            started_by_us = False
+                if db < mute_db:
+                    lo_count += 1
+                    hi_count = 0
+                    if lo_count >= mute_frames:
+                        state = "muted"
+                        lo_count = 0
+                        log(f"transition unmuted->muted db={db:.1f}", debug=debug)
+                        if debug:
+                            continue
+                        if is_dictate_recording():
+                            elapsed = time.monotonic() - last_start_ts
+                            if last_start_ts > 0.0 and elapsed < 0.8:
+                                time.sleep(0.8 - elapsed)
+                            log("trigger stop mitthu", debug=debug)
+                            trigger_dictate(node, debug=debug)
+                            started_by_us = False
+                        else:
+                            started_by_us = False
+                else:
+                    lo_count = 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        current_proc = None
+
+    if running:
+        log(f"detached node={node} (stream ended)", debug=debug)
+        if not debug and started_by_us and is_dictate_recording():
+            log("RX disconnected while recording; triggering stop", debug=debug)
+            trigger_dictate(node, debug=debug)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="RODE Wireless GO II TX mute-button mitthu watcher"
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print live dB levels and transitions without triggering mitthu",
+    )
+    args = parser.parse_args()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    cfg = load_config()
+    waiting_logged = False
+
+    while running:
+        node = find_rode_node()
+        if not node:
+            if not waiting_logged:
+                log("waiting for RODE Wireless GO II RX", debug=args.debug)
+                waiting_logged = True
+            for _ in range(4):
+                if not running:
+                    break
+                time.sleep(0.5)
+            continue
+        waiting_logged = False
+        monitor_node(node, cfg, debug=args.debug)
+        if running:
+            time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    main()

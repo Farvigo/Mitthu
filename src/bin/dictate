@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+MITTHU_BIN="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Toggle mitthu: first run starts dictate-engine (pill, preview, recording); second run asks it to stop and type.
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mitthu"
+DIR="${XDG_RUNTIME_DIR:-/tmp}/dictate"
+umask 077
+mkdir -p "$DIR" "$CONF"
+chmod 700 "$DIR" 2>/dev/null || true
+set -a; [ -f "$CONF/settings.env" ] && . "$CONF/settings.env"; set +a
+touch "$CONF/words.txt" "$CONF/replacements.txt"
+PID="$DIR/rec.pid"
+STATE="$DIR/session.json"
+SESSION_LOCK="$DIR/session.lock"
+LOG="$DIR/log"
+PAUSED="$DIR/paused"
+ENGINE="$MITTHU_BIN/dictate-engine"
+
+log() { echo "$(date +%T) $*" >> "$LOG"; }
+
+players() { busctl --user list --no-legend 2>/dev/null | awk '{print $1}' | grep '^org.mpris.MediaPlayer2\.'; }
+pause_media() {
+  touch "$PAUSED"
+  chmod 600 "$PAUSED" 2>/dev/null || true
+  for p in $(players); do
+    st=$(busctl --user get-property "$p" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)
+    if [[ $st == *Playing* ]]; then
+      grep -qxF "$p" "$PAUSED" 2>/dev/null || echo "$p" >> "$PAUSED"
+      busctl --user call "$p" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Pause >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# Ignore a second trigger within 0.7s (key auto-repeat / double fire)
+exec 9>"$DIR/lock"
+flock -n 9 || { log "busy, ignored"; exit 0; }
+now=$(date +%s%N)
+last=$(cat "$DIR/last" 2>/dev/null || echo 0)
+echo "$now" > "$DIR/last"
+(( (now - last) / 1000000 < 700 )) && { log "debounced"; exit 0; }
+
+if [[ -f "$PID" ]] && kill -0 "$(cat "$PID" 2>/dev/null)" 2>/dev/null; then
+  p=$(cat "$PID")
+  phase=$(sed -n 's/.*"phase":"\([^"]*\)".*/\1/p' "$STATE" 2>/dev/null | head -1)
+  if [[ -z "$phase" || "$phase" == "starting" || "$phase" == "recording" ]]; then
+    log "stop requested pid=$p phase=${phase:-unknown}"
+    kill -USR1 "$p" 2>/dev/null || true
+  else
+    log "stop ignored pid=$p phase=$phase"
+    notify-send -t 1600 -i audio-input-microphone "Mitthu" "Still finishing the last mitthu…" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+# Never start a second session while one is still transcribing/typing
+exec 8>"$SESSION_LOCK"
+if ! flock -n 8; then
+  log "session busy, ignored"
+  notify-send -t 1600 -i audio-input-microphone "Mitthu" "Still finishing the last mitthu…" 2>/dev/null || true
+  exit 0
+fi
+exec 8>&-
+
+# A muted default mic records silence (skip check when explicit DICTATE_TARGET is supplied)
+if [[ -z "${DICTATE_TARGET:-}" ]]; then
+  if wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED; then
+    notify-send -t 3000 -i microphone-sensitivity-muted "Mitthu" "Microphone is muted — unmute it and try again"
+    log "mic muted, not recording"
+    exit 0
+  fi
+fi
+
+rm -f "$PID" "$STATE" "$DIR/rec.wav"
+# Clean up any orphaned recorder from an earlier hard crash (safe: session lock is free)
+# Do not terminate unrelated recording processes.
+[[ "${DICTATE_PAUSE_MEDIA:-1}" == "1" ]] && pause_media
+
+args=(--pid-file "$PID")
+[[ -n "${DICTATE_TARGET:-}" ]] && args+=(--target "$DICTATE_TARGET")
+nohup "$ENGINE" "${args[@]}" </dev/null >/dev/null 2>&1 9>&- &
+# Wait briefly so $PID exists before releasing the launch lock
+for _ in 1 2 3 4 5 6; do
+  [[ -f "$PID" ]] && break
+  sleep 0.05
+done

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mitthu
+Comment=Mitthu dictation settings
+Exec="@BIN_DIR@/dictate-settings"
+Icon=mitthu
+Terminal=false
+Categories=Utility;Accessibility;
+StartupWMClass=mitthu

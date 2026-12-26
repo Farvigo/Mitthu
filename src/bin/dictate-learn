@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+MITTHU_BIN="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Select a correctly spelled word/phrase, press the shortcut: it is added to your mitthu vocabulary.
+# Optionally type what mitthu wrote instead, and it will be auto-replaced from now on.
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mitthu"; mkdir -p "$CONF"
+WORD=$(wl-paste --primary --no-newline 2>/dev/null | head -c 200)
+[[ -z "$WORD" ]] && WORD=$(zenity --entry --title "Teach mitthu" --text "Correct word or phrase:" 2>/dev/null)
+[[ -z "$WORD" ]] && exit 0
+WRONG=$(zenity --entry --title "Teach mitthu" \
+  --text "Adding \"$WORD\" to your vocabulary.\n\nWhat did mitthu write instead? (optional — leave blank to skip)" 2>/dev/null)
+grep -qxiF -- "$WORD" "$CONF/words.txt" 2>/dev/null || echo "$WORD" >> "$CONF/words.txt"
+[[ -n "$WRONG" ]] && echo "$WRONG => $WORD" >> "$CONF/replacements.txt"
+notify-send -t 2500 -i accessories-dictionary "Mitthu learned" "$WORD${WRONG:+  (replaces \"$WRONG\")}"

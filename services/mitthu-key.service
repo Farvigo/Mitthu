@@ -1,0 +1,12 @@
+[Unit]
+Description=Right Ctrl tap -> mitthu
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/lib/mitthu/bin/dictate-key
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

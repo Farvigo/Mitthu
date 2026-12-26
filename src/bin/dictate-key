@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Right Ctrl tap -> toggle mitthu, plus 25s post-mitthu auto-learning observer."""
+import asyncio
+import json
+import os
+import subprocess
+import time
+
+import evdev
+from evdev import ecodes as e
+
+TRIGGER = e.KEY_RIGHTCTRL
+HOME = os.path.expanduser("~")
+CMD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dictate")
+VOCAB_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dictate-vocab")
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu")
+LAST_SESSION_PATH = os.path.join(RUNTIME_DIR, "last_session.json")
+SETTINGS_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "mitthu", "settings.env")
+LEARN_WINDOW_SECS = 60.0
+BURST_IDLE_SECS = 3.0
+_LEARN_CFG = {"mtime": None, "on": False}
+
+
+def auto_learn_enabled():
+    try:
+        mtime = os.path.getmtime(SETTINGS_PATH)
+    except OSError:
+        mtime = 0.0
+    if mtime != _LEARN_CFG["mtime"]:
+        on = False
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if line.startswith("DICTATE_AUTO_LEARN="):
+                        val = line.split("=", 1)[1].strip("\"' ").lower()
+                        on = val in ("1", "true", "yes", "on")
+        except OSError:
+            pass
+        _LEARN_CFG["mtime"] = mtime
+        _LEARN_CFG["on"] = on
+    return _LEARN_CFG["on"]
+
+# Standard US QWERTY key map: code -> (unshifted, shifted)
+KEYMAP = {
+    e.KEY_A: ("a", "A"), e.KEY_B: ("b", "B"), e.KEY_C: ("c", "C"), e.KEY_D: ("d", "D"),
+    e.KEY_E: ("e", "E"), e.KEY_F: ("f", "F"), e.KEY_G: ("g", "G"), e.KEY_H: ("h", "H"),
+    e.KEY_I: ("i", "I"), e.KEY_J: ("j", "J"), e.KEY_K: ("k", "K"), e.KEY_L: ("l", "L"),
+    e.KEY_M: ("m", "M"), e.KEY_N: ("n", "N"), e.KEY_O: ("o", "O"), e.KEY_P: ("p", "P"),
+    e.KEY_Q: ("q", "Q"), e.KEY_R: ("r", "R"), e.KEY_S: ("s", "S"), e.KEY_T: ("t", "T"),
+    e.KEY_U: ("u", "U"), e.KEY_V: ("v", "V"), e.KEY_W: ("w", "W"), e.KEY_X: ("x", "X"),
+    e.KEY_Y: ("y", "Y"), e.KEY_Z: ("z", "Z"),
+    e.KEY_0: ("0", ")"), e.KEY_1: ("1", "!"), e.KEY_2: ("2", "@"), e.KEY_3: ("3", "#"),
+    e.KEY_4: ("4", "$"), e.KEY_5: ("5", "%"), e.KEY_6: ("6", "^"), e.KEY_7: ("7", "&"),
+    e.KEY_8: ("8", "*"), e.KEY_9: ("9", "("),
+    e.KEY_MINUS: ("-", "_"), e.KEY_EQUAL: ("=", "+"),
+    e.KEY_APOSTROPHE: ("'", '"'), e.KEY_DOT: (".", ">"), e.KEY_COMMA: (",", "<"),
+    e.KEY_SLASH: ("/", "?"), e.KEY_SPACE: (" ", " "),
+}
+
+SHIFT_KEYS = {e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT}
+CTRL_KEYS = {e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL}
+FLUSH_KEYS = {
+    e.KEY_ENTER, e.KEY_KPENTER, e.KEY_TAB, e.KEY_ESC,
+    e.KEY_LEFT, e.KEY_RIGHT, e.KEY_UP, e.KEY_DOWN,
+    e.KEY_HOME, e.KEY_END, e.KEY_PAGEUP, e.KEY_PAGEDOWN,
+}
+
+
+def find_keyboards():
+    devs = {}
+    for p in evdev.list_devices():
+        try:
+            d = evdev.InputDevice(p)
+        except OSError:
+            continue
+        if "ydotool" in d.name.lower():
+            d.close()
+            continue
+        keys = d.capabilities().get(e.EV_KEY, [])
+        if TRIGGER in keys and e.KEY_A in keys:
+            devs[p] = d
+        else:
+            d.close()
+    return devs
+
+
+def load_active_session():
+    if not os.path.isfile(LAST_SESSION_PATH):
+        return None
+    try:
+        with open(LAST_SESSION_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if time.time() - float(data.get("ts", 0)) <= LEARN_WINDOW_SECS and data.get("text"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+class LearnerState:
+    def __init__(self):
+        self.shift_held = set()
+        self.ctrl_held = set()
+        self.session = None
+        self.backspaces = 0
+        self.typed = []
+        self.last_event_ts = 0.0
+        self.flush_task = None
+
+    def reset_burst(self):
+        self.backspaces = 0
+        self.typed = []
+        self.last_event_ts = 0.0
+
+    def _submit_burst(self):
+        typed_text = "".join(self.typed).strip()
+        bs = self.backspaces
+        sess = self.session
+        self.reset_burst()
+        if not sess or bs <= 0 or len(typed_text) < 2:
+            return
+        if not auto_learn_enabled():
+            return
+        mon_json = json.dumps(sess.get("monitor")) if sess.get("monitor") else ""
+        try:
+            subprocess.Popen(
+                [VOCAB_BIN, "learn-event", sess["text"], str(bs), typed_text, mon_json],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+    def _schedule_flush(self):
+        if self.flush_task and not self.flush_task.done():
+            self.flush_task.cancel()
+        self.flush_task = asyncio.create_task(self._idle_flush())
+
+    async def _idle_flush(self):
+        try:
+            await asyncio.sleep(BURST_IDLE_SECS)
+            if self.typed and self.backspaces > 0:
+                self._submit_burst()
+        except asyncio.CancelledError:
+            pass
+
+    def handle_key(self, code, value):
+        if code in SHIFT_KEYS:
+            if value == 1:
+                self.shift_held.add(code)
+            elif value == 0:
+                self.shift_held.discard(code)
+            return
+        if code in CTRL_KEYS:
+            if value == 1:
+                self.ctrl_held.add(code)
+            elif value == 0:
+                self.ctrl_held.discard(code)
+            return
+        if value not in (1, 2):  # press or auto-repeat
+            return
+
+        if not auto_learn_enabled():
+            if self.typed or self.backspaces:
+                self.reset_burst()
+            self.session = None
+            return
+
+        active = load_active_session()
+        if active is None:
+            if self.typed or self.backspaces:
+                self.reset_burst()
+            self.session = None
+            return
+        if self.session is None or self.session.get("ts") != active.get("ts"):
+            self.reset_burst()
+            self.session = active
+
+        if code in (e.KEY_BACKSPACE, e.KEY_DELETE):
+            # If user had started typing a correction and hits backspace/delete, edit our buffer
+            if self.typed:
+                if self.ctrl_held:
+                    while self.typed and self.typed[-1] == " ":
+                        self.typed.pop()
+                    while self.typed and self.typed[-1] != " ":
+                        self.typed.pop()
+                else:
+                    self.typed.pop()
+            else:
+                self.backspaces += 5 if self.ctrl_held else 1
+            self.last_event_ts = time.monotonic()
+            self._schedule_flush()
+            return
+
+        if code in FLUSH_KEYS:
+            if self.typed and self.backspaces > 0:
+                self._submit_burst()
+            else:
+                self.reset_burst()
+            return
+
+        if self.ctrl_held:
+            # Ignore Ctrl+C / Ctrl+V / Ctrl+Z etc.
+            return
+
+        if self.backspaces > 0 and code in KEYMAP:
+            pair = KEYMAP[code]
+            ch = pair[1] if self.shift_held else pair[0]
+            if ch == " " and len("".join(self.typed).strip()) >= 2:
+                # Allow multi-word replacements like "Wispr Flow" up to 3 words
+                if self.typed.count(" ") >= 2:
+                    self._submit_burst()
+                    return
+            self.typed.append(ch)
+            self.last_event_ts = time.monotonic()
+            self._schedule_flush()
+
+
+async def watch(path, dev, state, learner, watched):
+    try:
+        async for ev in dev.async_read_loop():
+            if ev.type != e.EV_KEY:
+                continue
+            # Right Ctrl tap -> toggle mitthu
+            if ev.code == TRIGGER:
+                if ev.value == 1:
+                    state.update(down=time.monotonic(), clean=True)
+                elif ev.value == 0 and state.get("clean") and time.monotonic() - state["down"] < 0.5:
+                    state["clean"] = False
+                    subprocess.Popen([CMD])
+            elif ev.value == 1:
+                state["clean"] = False
+            # Lightweight post-mitthu correction observer
+            learner.handle_key(ev.code, ev.value)
+    except OSError:
+        pass  # device unplugged or BT sleep
+    finally:
+        watched.pop(path, None)
+        try:
+            dev.close()
+        except OSError:
+            pass
+
+
+async def main():
+    state = {}
+    learner = LearnerState()
+    watched = {}
+    while True:
+        for path, dev in find_keyboards().items():
+            if path in watched:
+                dev.close()
+                continue
+            watched[path] = asyncio.create_task(watch(path, dev, state, learner, watched))
+        await asyncio.sleep(2)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

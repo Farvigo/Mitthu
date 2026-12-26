@@ -1,0 +1,13 @@
+[Unit]
+Description=Wispr-Flow style floating mitthu pill
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Environment=GDK_BACKEND=x11
+ExecStart=%h/.local/lib/mitthu/bin/dictate-pill
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Auto-learning vocabulary and replacements manager for ~/.local/bin/dictate."""
+import json
+import os
+import re
+import socket
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DEFAULT_CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "mitthu")
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu")
+PILL_SOCK = os.path.join(RUNTIME_DIR, "pill.sock")
+
+STOPWORDS = {
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "one",
+    "our", "out", "this", "that", "with", "from", "they", "have", "been", "what",
+    "when", "will", "more", "like", "just", "into", "your", "than", "then", "also",
+    "very", "some", "them", "were", "here", "there", "only", "make", "good", "well",
+    "hai", "hain", "kar", "aur", "nahi", "kya", "mein", "par", "bhi", "toh", "yeh",
+    "woh", "main", "mera", "mere", "meri", "tera", "tum", "hum", "aap", "ek", "ko",
+    "ka", "ki", "ke", "se", "ne", "ho", "tha", "the", "thi", "raha", "rahi", "rahe",
+}
+
+VOWEL_FOLD = str.maketrans({
+    "ø": "o", "Ø": "o", "é": "e", "è": "e", "ê": "e", "ë": "e",
+    "á": "a", "à": "a", "â": "a", "ä": "a", "í": "i", "ó": "o", "ú": "u",
+})
+
+
+def send_pill(msg):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.35)
+        s.connect(PILL_SOCK)
+        s.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def _paths(conf_dir=None):
+    d = conf_dir or os.environ.get("DICTATE_CONF_DIR") or DEFAULT_CONF_DIR
+    os.makedirs(d, exist_ok=True)
+    return (
+        os.path.join(d, "words.txt"),
+        os.path.join(d, "replacements.txt"),
+        os.path.join(d, "learned.json"),
+    )
+
+
+def _norm(s):
+    s = s.translate(VOWEL_FOLD).lower()
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _skeleton(s):
+    s = _norm(s)
+    # Collapse common phonetic variants (ph->f, ee->i, oo->u, etc.)
+    s = s.replace("ph", "f").replace("wh", "w").replace("ee", "i").replace("oo", "u")
+    s = s.replace("ck", "k").replace("qu", "kw").replace("sh", "s").replace("th", "t")
+    if not s:
+        return ""
+    # Keep first char + consonants collapsed
+    head = s[0]
+    rest = re.sub(r"[aeiouh]", "", s[1:])
+    collapsed = head + re.sub(r"(.)\1+", r"\1", rest)
+    return collapsed
+
+
+def _levenshtein(a, b):
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _sim(a, b):
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return 1.0 - (_levenshtein(a, b) / max(len(a), len(b)))
+
+
+def _read_words(words_path):
+    if not os.path.isfile(words_path):
+        return []
+    with open(words_path, "r", encoding="utf-8") as f:
+        return [ln.strip() for ln in f if ln.strip()]
+
+
+def _write_words(words_path, words):
+    with open(words_path, "w", encoding="utf-8") as f:
+        for w in words:
+            f.write(w + "\n")
+    try:
+        os.chmod(words_path, 0o600)
+    except OSError:
+        pass
+
+
+def _read_repls(repls_path):
+    if not os.path.isfile(repls_path):
+        return []
+    out = []
+    with open(repls_path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if "=>" not in line:
+                continue
+            src, dst = line.split("=>", 1)
+            src, dst = src.strip(), dst.strip()
+            if src and dst:
+                out.append((src, dst))
+    return out
+
+
+def _write_repls(repls_path, repls):
+    with open(repls_path, "w", encoding="utf-8") as f:
+        for src, dst in repls:
+            f.write(f"{src} => {dst}\n")
+    try:
+        os.chmod(repls_path, 0o600)
+    except OSError:
+        pass
+
+
+def _read_history(hist_path):
+    if not os.path.isfile(hist_path):
+        return []
+    try:
+        with open(hist_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _write_history(hist_path, hist):
+    with open(hist_path, "w", encoding="utf-8") as f:
+        json.dump(hist, f, indent=2, ensure_ascii=False)
+    try:
+        os.chmod(hist_path, 0o600)
+    except OSError:
+        pass
+
+
+def add_word(word, conf_dir=None):
+    word = word.strip()
+    if not word:
+        return False
+    words_path, _, _ = _paths(conf_dir)
+    words = _read_words(words_path)
+    key = word.lower()
+    new_words = [w for w in words if w.lower() != key]
+    new_words.append(word)
+    changed = new_words != words
+    if changed:
+        _write_words(words_path, new_words)
+    return changed
+
+
+def add_rule(wrong, right, conf_dir=None):
+    wrong, right = wrong.strip(), right.strip()
+    if not wrong or not right or wrong == right:
+        return False
+    _, repls_path, _ = _paths(conf_dir)
+    repls = _read_repls(repls_path)
+    key = wrong.lower()
+    new_repls = [(s, d) for s, d in repls if s.lower() != key]
+    new_repls.append((wrong, right))
+    changed = new_repls != repls
+    if changed:
+        _write_repls(repls_path, new_repls)
+    return changed
+
+
+def _extract_candidates(session_text):
+    # Preserve words with internal hyphens/apostrophes/accented chars
+    tokens = re.findall(r"[A-Za-zÀ-ÿØø0-9][A-Za-zÀ-ÿØø0-9'’-]*", session_text)
+    cands = []
+    n = len(tokens)
+    for i in range(n):
+        for span in (1, 2, 3):
+            if i + span <= n:
+                phrase = " ".join(tokens[i : i + span])
+                is_tail = (i + span == n)
+                cands.append((phrase, span, is_tail))
+    return cands
+
+
+def detect_and_learn(session_text, backspaces, typed_text, monitor=None, conf_dir=None, notify=True):
+    """Learn a safe vocabulary word from a self-correction at the END of the dictated text.
+
+    Safety rules: tail-only candidates, matching backspace count, no case-only edits,
+    no stopwords/short fragments, score >= 0.72, and vocabulary-only (never a global rule).
+    """
+    right = re.sub(r"^[\s.,!?;:\"'()]+|[\s.,!?;:\"'()]+$", "", typed_text or "").strip()
+    if len(right) < 3 or len(right) > 40:
+        return None
+    right_words = right.split()
+    if not (1 <= len(right_words) <= 3):
+        return None
+    if not session_text or not session_text.strip():
+        return None
+    if backspaces <= 0:
+        return None
+
+    r_norm = _norm(right)
+    if len(r_norm) < 3:
+        return None
+    if right.lower() in STOPWORDS:
+        return None
+    r_skel = _skeleton(right)
+
+    tokens = re.findall(r"[A-Za-zÀ-ÿØø0-9][A-Za-zÀ-ÿØø0-9'’-]*", session_text)
+    if not tokens:
+        return None
+    candidates = []
+    for span in (1, 2, 3):
+        if span <= len(tokens):
+            candidates.append((" ".join(tokens[-span:]), span))
+
+    best = None  # (score, wrong)
+    for cand, span in candidates:
+        if cand == right or cand.lower() == right.lower():
+            continue  # case-only edits are not safe to auto-learn
+        if len(cand) < 3 or len(cand) > 40:
+            continue
+        if cand.lower() in STOPWORDS:
+            continue
+        if abs(backspaces - len(cand)) > 2:
+            continue
+        c_norm = _norm(cand)
+        if not c_norm or c_norm == r_norm:
+            continue
+        # Partial typing/prefix of the wrong word is not a complete correction
+        if c_norm.startswith(r_norm) or r_norm.startswith(c_norm):
+            continue
+        lev_sim = _sim(c_norm, r_norm)
+        skel_sim = _sim(_skeleton(cand), r_skel)
+        score = 0.55 * lev_sim + 0.45 * skel_sim
+        if score < 0.72:
+            continue
+        if best is None or score > best[0]:
+            best = (score, cand)
+
+    if best is None:
+        return None
+
+    score, wrong = best
+    words_path, repls_path, hist_path = _paths(conf_dir)
+    added_word = add_word(right, conf_dir=conf_dir)
+    added_rule = False  # auto-learning only adds vocabulary; global rules are explicit (CLI/Settings)
+    if not added_word:
+        return None
+
+    hist = _read_history(hist_path)
+    entry = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "wrong": wrong,
+        "right": right,
+        "score": round(score, 3),
+        "added_word": added_word,
+        "added_rule": added_rule,
+        "context": session_text[-80:],
+    }
+    hist.append(entry)
+    _write_history(hist_path, hist[-200:])
+
+    if notify:
+        msg = {
+            "cmd": "toast",
+            "kind": "learned",
+            "text": f"Added word: {right}",
+            "ms": 2600,
+        }
+        if monitor:
+            msg["monitor"] = monitor
+        send_pill(msg)
+
+    return entry
+
+
+def cmd_list(conf_dir=None):
+    words_path, repls_path, _ = _paths(conf_dir)
+    words = _read_words(words_path)
+    repls = _read_repls(repls_path)
+    print(f"Vocabulary ({len(words)}):")
+    for w in words:
+        print(f"  {w}")
+    print(f"Replacements ({len(repls)}):")
+    for s, d in repls:
+        print(f"  {s} => {d}")
+
+
+def cmd_undo(conf_dir=None):
+    words_path, repls_path, hist_path = _paths(conf_dir)
+    hist = _read_history(hist_path)
+    if not hist:
+        print("Nothing to undo.")
+        return 0
+    last = hist.pop()
+    _write_history(hist_path, hist)
+    if last.get("added_rule"):
+        repls = _read_repls(repls_path)
+        repls = [(s, d) for s, d in repls if s.lower() != last["wrong"].lower()]
+        _write_repls(repls_path, repls)
+    if last.get("added_word"):
+        words = _read_words(words_path)
+        words = [w for w in words if w.lower() != last["right"].lower()]
+        _write_words(words_path, words)
+    print(f"Undid: {last['wrong']} => {last['right']}")
+    return 0
+
+
+def cmd_remove(term, conf_dir=None):
+    words_path, repls_path, _ = _paths(conf_dir)
+    key = term.strip().lower()
+    words = _read_words(words_path)
+    new_words = [w for w in words if w.lower() != key]
+    repls = _read_repls(repls_path)
+    new_repls = [(s, d) for s, d in repls if s.lower() != key and d.lower() != key]
+    _write_words(words_path, new_words)
+    _write_repls(repls_path, new_repls)
+    print(
+        f"Removed {len(words) - len(new_words)} word(s) and "
+        f"{len(repls) - len(new_repls)} rule(s) matching '{term}'."
+    )
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] == "list":
+        cmd_list()
+        return 0
+    cmd = args[0]
+    if cmd == "add" and len(args) >= 2:
+        word = " ".join(args[1:])
+        add_word(word)
+        print(f"Added word: {word}")
+        return 0
+    if cmd == "fix" and len(args) >= 3:
+        wrong, right = args[1], " ".join(args[2:])
+        add_word(right)
+        add_rule(wrong, right)
+        print(f"Added rule: {wrong} => {right}")
+        return 0
+    if cmd == "undo":
+        return cmd_undo()
+    if cmd == "remove" and len(args) >= 2:
+        cmd_remove(" ".join(args[1:]))
+        return 0
+    if cmd == "learn-event" and len(args) >= 4:
+        session_text = args[1]
+        backspaces = int(args[2])
+        typed_text = args[3]
+        mon = None
+        if len(args) >= 5 and args[4]:
+            try:
+                mon = json.loads(args[4])
+            except Exception:
+                mon = None
+        res = detect_and_learn(session_text, backspaces, typed_text, monitor=mon)
+        if res:
+            print(json.dumps(res, ensure_ascii=False))
+        return 0
+    print("Usage: dictate-vocab {list|add <word>|fix <wrong> <right>|undo|remove <term>}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

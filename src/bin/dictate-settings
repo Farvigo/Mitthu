@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Mitthu app/settings (GTK3). Edits ~/.config/mitthu/settings.env, words.txt, replacements.txt."""
+import json
+import os
+import subprocess
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk
+
+from dictate_common import (
+    BIN_DIR,
+    CONF_DIR,
+    DEFAULTS,
+    LEARNED_PATH,
+    PROVIDERS_PATH,
+    REPLS_PATH,
+    SETTINGS_PATH,
+    WORDS_PATH,
+    is_on,
+    read_settings,
+    restart_services,
+    set_service_enabled,
+    svc_active,
+    svc_enabled,
+    write_settings,
+)
+
+LOG_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu", "log")
+
+LANGS = [("auto", "Auto (Hindi + English + Hinglish)"), ("en", "English only"), ("hi", "Hindi only")]
+PREVIEWS = [
+    ("local", "Live preview (local, free, unlimited)"),
+    ("groq", "Live preview (Groq cloud, uses quota)"),
+    ("0", "Off (just waveform)"),
+]
+ENGINES = [
+    ("groq", "Cloud chain (Groq → Cloudflare → Gemini → local)"),
+    ("local", "Offline only (local Whisper, zero cloud)"),
+]
+GROQ_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"]
+SERVICES = ["mitthu-key", "mitthu-pill", "mitthu-whisper", "mitthu-tray", "mitthu-rode", "ydotool"]
+
+
+def write_private(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def readable_private(path):
+    try:
+        return os.path.isfile(path) and (os.stat(path).st_mode & 0o077) == 0
+    except OSError:
+        return False
+
+
+def have_key(name):
+    paths = [PROVIDERS_PATH, os.path.join(CONF_DIR, "groq.env")]
+    if name == "GROQ_API_KEY":
+        if os.environ.get(name, "").strip():
+            return True
+    elif name.startswith("GEMINI"):
+        if os.environ.get(name, "").strip():
+            return True
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if ln.startswith(name + "=") and len(ln.split("=", 1)[1].strip("\"' ")) > 5:
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def svc_state(name):
+    r = subprocess.run(["systemctl", "--user", "is-active", name], capture_output=True, text=True)
+    return r.stdout.strip() or "unknown"
+
+
+def combo(options, current):
+    c = Gtk.ComboBoxText()
+    for val, label in options:
+        c.append(val, label)
+    c.set_active_id(current if any(current == o[0] for o in options) else options[0][0])
+    return c
+
+
+def switch(active):
+    return Gtk.Switch(halign=Gtk.Align.START, active=bool(active))
+
+
+class Win(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Mitthu Settings")
+        self.set_icon_name("mitthu")
+        self.set_default_size(620, 660)
+        s = read_settings()
+        self._initial = s
+        notebook = Gtk.Notebook()
+        self.add(notebook)
+
+        # ---------------- General ----------------
+        grid = Gtk.Grid(column_spacing=16, row_spacing=10, margin=18)
+        r = 0
+
+        def row(label, widget):
+            nonlocal r
+            lb = Gtk.Label(label=label, xalign=0)
+            lb.set_line_wrap(True)
+            lb.set_hexpand(False)
+            widget.set_hexpand(True)
+            grid.attach(lb, 0, r, 1, 1)
+            grid.attach(widget, 1, r, 1, 1)
+            r += 1
+
+        self.lang = combo(LANGS, s["DICTATE_LANG"]); row("Language", self.lang)
+        self.prev = combo(PREVIEWS, s["DICTATE_LIVE_PREVIEW"]); row("Live preview", self.prev)
+        self.eng = combo(ENGINES, s["DICTATE_ENGINE"]); row("Speech engine", self.eng)
+        self.gm = combo([(m, m) for m in GROQ_MODELS], s["DICTATE_GROQ_MODEL"]); row("Groq speech model", self.gm)
+        self.gemini = Gtk.Entry(text=s["DICTATE_GEMINI_MODEL"])
+        row("Gemini speech model", self.gemini)
+        self.polish_model = Gtk.Entry(text=s["DICTATE_POLISH_MODEL"])
+        row("Smart Polish model (Groq)", self.polish_model)
+        self.polish = switch(s["DICTATE_POLISH"] == "1")
+        row("Smart Polish (fix fillers, punctuation, Roman Hinglish)", self.polish)
+        self.media = switch(s["DICTATE_PAUSE_MEDIA"] == "1")
+        row("Pause media while dictating", self.media)
+        self.autolearn = switch(is_on(s["DICTATE_AUTO_LEARN"], False))
+        row("Learn corrections automatically (vocabulary only)", self.autolearn)
+        self.maxsecs = Gtk.SpinButton.new_with_range(15, 600, 15)
+        self.maxsecs.set_value(float(self._max_secs(s)))
+        row("Max recording length (seconds; 300 = 5 min)", self.maxsecs)
+        self.tray = switch(svc_active("mitthu-tray"))
+        row("Tray icon (show now + start at login)", self.tray)
+        self.rode = switch(svc_active("mitthu-rode"))
+        row("RØDE mute-button trigger (Right Ctrl always works)", self.rode)
+        self.logtext = switch(is_on(s["DICTATE_LOG_TEXT"], False))
+        row("Log transcript text in runtime log (debug; off is more private)", self.logtext)
+
+        bx = Gtk.Box(spacing=8)
+        save = Gtk.Button(label="Save && Apply")
+        save.get_style_context().add_class("suggested-action")
+        save.connect("clicked", self.on_save)
+        test = Gtk.Button(label="Test mitthu now")
+        test.connect("clicked", lambda *_: subprocess.Popen([os.path.join(BIN_DIR, "dictate")]))
+        bx.pack_start(save, False, False, 0)
+        bx.pack_start(test, False, False, 0)
+        grid.attach(bx, 0, r, 2, 1); r += 1
+        self.status = Gtk.Label(label="", xalign=0)
+        self.status.set_line_wrap(True)
+        grid.attach(self.status, 0, r, 2, 1); r += 1
+        hint = Gtk.Label(label="Trigger: tap Right Ctrl to start, tap again to stop.", xalign=0)
+        grid.attach(hint, 0, r, 2, 1)
+
+        gsw = Gtk.ScrolledWindow()
+        gsw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        gsw.add(grid)
+        notebook.append_page(gsw, Gtk.Label(label="General"))
+
+        # ---------------- Vocabulary ----------------
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=14)
+        v.pack_start(Gtk.Label(label="Custom words (one per line) — names, brands, jargon:", xalign=0), False, False, 0)
+        self.words = self.textbox(WORDS_PATH)
+        v.pack_start(self.words[0], True, True, 0)
+        v.pack_start(Gtk.Label(label="Manual corrections (wrong => right), one per line:", xalign=0), False, False, 0)
+        self.repls = self.textbox(REPLS_PATH)
+        v.pack_start(self.repls[0], True, True, 0)
+        vb = Gtk.Button(label="Save vocabulary")
+        vb.connect("clicked", self.on_save_vocab)
+        v.pack_start(vb, False, False, 0)
+        v.pack_start(
+            Gtk.Label(
+                label="Auto-learn only adds safe vocabulary words from a correction at the end of your mitthu. "
+                      "Global corrections (wrong => right) are added only by you.",
+                xalign=0,
+            ),
+            False, False, 0,
+        )
+        hist_head = Gtk.Label(label="Recently auto-learned (last 5):", xalign=0)
+        v.pack_start(hist_head, False, False, 0)
+        self.histlabel = Gtk.Label(label="", xalign=0)
+        self.histlabel.set_selectable(True)
+        v.pack_start(self.histlabel, False, False, 0)
+        hb = Gtk.Box(spacing=8)
+        undo = Gtk.Button(label="Undo last learned")
+        undo.connect("clicked", self.on_undo)
+        refresh_h = Gtk.Button(label="Refresh")
+        refresh_h.connect("clicked", lambda *_: self.refresh_history())
+        hb.pack_start(undo, False, False, 0)
+        hb.pack_start(refresh_h, False, False, 0)
+        v.pack_start(hb, False, False, 0)
+        self.vstatus = Gtk.Label(label="", xalign=0)
+        v.pack_start(self.vstatus, False, False, 0)
+        notebook.append_page(v, Gtk.Label(label="Vocabulary"))
+        self.refresh_history()
+
+        # ---------------- Status ----------------
+        st = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=18)
+        self.stlabel = Gtk.Label(xalign=0)
+        self.stlabel.set_selectable(True)
+        st.pack_start(self.stlabel, False, False, 0)
+        sb = Gtk.Box(spacing=8)
+        rb = Gtk.Button(label="Restart all mitthu services")
+        rb.connect("clicked", self.on_restart)
+        refb = Gtk.Button(label="Refresh status")
+        refb.connect("clicked", lambda *_: self.refresh_status())
+        slb = Gtk.Button(label="Open log")
+        slb.connect("clicked", lambda *_: subprocess.Popen(["xdg-open", LOG_PATH]))
+        sb.pack_start(rb, False, False, 0)
+        sb.pack_start(refb, False, False, 0)
+        sb.pack_start(slb, False, False, 0)
+        st.pack_start(sb, False, False, 0)
+        ph = Gtk.Label(label="", xalign=0)
+        ph.set_line_wrap(True)
+        ph.set_text(
+            "Privacy: transcripts are not written to the runtime log by default. "
+            "Custom words, corrections and history are stored with owner-only permissions (600)."
+        )
+        st.pack_start(ph, False, False, 0)
+        notebook.append_page(st, Gtk.Label(label="Status"))
+        self.refresh_status()
+        self.show_all()
+
+    @staticmethod
+    def _max_secs(s):
+        try:
+            return max(15, min(600, int(float(s.get("DICTATE_MAX_SECS", "300")))))
+        except (TypeError, ValueError):
+            return 300
+
+    def textbox(self, path):
+        sw = Gtk.ScrolledWindow()
+        sw.set_shadow_type(Gtk.ShadowType.IN)
+        tv = Gtk.TextView()
+        tv.set_monospace(True)
+        tv.get_buffer().set_text(read_text(path))
+        sw.add(tv)
+        return sw, tv
+
+    def reload_textbox(self, box, path):
+        tv = box[1]
+        tv.get_buffer().set_text(read_text(path))
+
+    def refresh_history(self):
+        try:
+            with open(LEARNED_PATH, "r", encoding="utf-8") as f:
+                hist = json.load(f)
+            if not isinstance(hist, list):
+                hist = []
+        except (OSError, ValueError):
+            hist = []
+        if not hist:
+            self.histlabel.set_text("Nothing auto-learned yet.")
+            return
+        lines = []
+        for h in hist[-5:][::-1]:
+            when = str(h.get("ts", ""))[5:16]
+            kind = "rule" if h.get("added_rule") else "word"
+            lines.append(f"{when}  {h.get('wrong', '?')} → {h.get('right', '?')}  ({kind})")
+        self.histlabel.set_text("\n".join(lines))
+
+    def refresh_status(self):
+        lines = []
+        for n in SERVICES:
+            st = svc_state(n)
+            en = "enabled" if svc_enabled(n) else "disabled"
+            lines.append(f"{'●' if st == 'active' else '○'}  {n}: {st} ({en})")
+        lines.append("")
+        for k, label in (("GROQ_API_KEY", "Groq"), ("CLOUDFLARE_API_TOKEN", "Cloudflare"), ("GEMINI_API_KEY", "Google Gemini")):
+            lines.append(f"{'✔' if have_key(k) else '✘'}  {label} key {'configured' if have_key(k) else 'missing'}")
+        for path, name in ((WORDS_PATH, "words"), (REPLS_PATH, "corrections"), (LEARNED_PATH, "history"), (SETTINGS_PATH, "settings")):
+            if os.path.exists(path):
+                mode = "600" if readable_private(path) else "permissions open"
+                lines.append(f"•  {name}: present ({mode})")
+        self.stlabel.set_text("\n".join(lines))
+
+    def on_save(self, *_):
+        gemini = self.gemini.get_text().strip() or DEFAULTS["DICTATE_GEMINI_MODEL"]
+        polish_model = self.polish_model.get_text().strip() or DEFAULTS["DICTATE_POLISH_MODEL"]
+        d = read_settings()
+        d.update({
+            "DICTATE_LANG": self.lang.get_active_id(),
+            "DICTATE_LIVE_PREVIEW": self.prev.get_active_id(),
+            "DICTATE_ENGINE": self.eng.get_active_id(),
+            "DICTATE_GROQ_MODEL": self.gm.get_active_id(),
+            "DICTATE_GEMINI_MODEL": gemini,
+            "DICTATE_POLISH_MODEL": polish_model,
+            "DICTATE_POLISH": "1" if self.polish.get_active() else "0",
+            "DICTATE_PAUSE_MEDIA": "1" if self.media.get_active() else "0",
+            "DICTATE_AUTO_LEARN": "1" if self.autolearn.get_active() else "0",
+            "DICTATE_MAX_SECS": str(int(self.maxsecs.get_value())),
+            "DICTATE_LOG_TEXT": "1" if self.logtext.get_active() else "0",
+        })
+        write_settings(d)
+        set_service_enabled("mitthu-tray", self.tray.get_active())
+        set_service_enabled("mitthu-rode", self.rode.get_active())
+        self.status.set_text("✔ Saved — applies from your next mitthu.")
+        self.refresh_status()
+
+    def on_save_vocab(self, *_):
+        for box, path in ((self.words, WORDS_PATH), (self.repls, REPLS_PATH)):
+            tv = box[1]
+            b = tv.get_buffer()
+            text = b.get_text(b.get_start_iter(), b.get_end_iter(), False).rstrip()
+            write_private(path, (text + "\n") if text else "")
+        self.vstatus.set_text("✔ Vocabulary saved.")
+
+    def on_undo(self, *_):
+        try:
+            out = subprocess.run(
+                [os.path.join(BIN_DIR, "dictate-vocab"), "undo"],
+                capture_output=True, text=True, timeout=5,
+            )
+            msg = (out.stdout or out.stderr).strip()
+        except Exception as exc:
+            msg = f"Undo failed: {type(exc).__name__}"
+        self.vstatus.set_text(msg or "Nothing to undo.")
+        self.reload_textbox(self.words, WORDS_PATH)
+        self.reload_textbox(self.repls, REPLS_PATH)
+        self.refresh_history()
+
+    def on_restart(self, *_):
+        restart_services()
+        self.status.set_text("Restarting mitthu services…")
+        GLib.timeout_add(700, lambda: (self.refresh_status(), False)[1])
+        self.refresh_status()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        w = self.props.active_window or Win(self)
+        w.present()
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("mitthu")
+    GLib.set_application_name("Mitthu")
+    App().run()

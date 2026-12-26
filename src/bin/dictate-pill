@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Wispr-Flow style floating pill widget (pure GTK3 + CSS, zero pycairo-gi dependency)."""
+import json
+import math
+import os
+import signal
+import socket
+import threading
+
+os.environ.setdefault("GDK_BACKEND", "x11")
+os.environ.setdefault("DISPLAY", ":0")
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu")
+SOCK_PATH = os.path.join(RUNTIME_DIR, "pill.sock")
+
+MIN_WIDTH = 220
+MAX_WIDTH = 720
+MIN_HEIGHT = 44
+MAX_HEIGHT = 116
+MAX_LINES = 3
+BOTTOM_MARGIN = 96
+NUM_BARS = 7
+TRANSCRIBE_WATCHDOG_MS = 60000
+TRANSCRIBE_WATCHDOG_HARD_MS = 120000
+
+PILL_CSS = b"""
+window#dictate-pill-win {
+    background-color: rgba(0, 0, 0, 0);
+}
+#pill-box {
+    background-color: rgba(18, 20, 26, 0.94);
+    border-radius: 22px;
+    border: 1.2px solid rgba(255, 255, 255, 0.16);
+    padding: 10px 18px 10px 16px;
+}
+#pill-box.recording {
+    border-color: rgba(255, 92, 92, 0.45);
+}
+#pill-box.transcribing {
+    border-color: rgba(115, 158, 255, 0.48);
+}
+#pill-box.done {
+    border-color: rgba(51, 217, 133, 0.52);
+}
+#pill-box.learned {
+    border-color: rgba(173, 115, 255, 0.62);
+}
+#pill-box.warn {
+    border-color: rgba(255, 184, 64, 0.55);
+}
+#rec-dot {
+    background-color: rgba(255, 89, 89, 0.98);
+    border-radius: 5px;
+    min-width: 10px;
+    min-height: 10px;
+}
+#wave-bar {
+    background-color: rgba(242, 245, 252, 0.90);
+    border-radius: 2px;
+    min-width: 3px;
+}
+#status-icon.done {
+    color: rgba(51, 217, 133, 0.98);
+    font-size: 14px;
+    font-weight: bold;
+}
+#status-icon.learned {
+    color: rgba(196, 148, 255, 0.98);
+    font-size: 14px;
+}
+#status-icon.warn {
+    color: rgba(255, 194, 64, 0.98);
+    font-size: 14px;
+}
+#pill-text {
+    color: rgba(245, 247, 252, 0.96);
+    font-family: "Inter", "Ubuntu", sans-serif;
+    font-size: 13.5px;
+}
+#pill-text.muted {
+    color: rgba(209, 217, 235, 0.80);
+}
+#pill-text.done {
+    color: rgba(214, 250, 230, 0.96);
+}
+#pill-text.learned {
+    color: rgba(235, 219, 255, 0.98);
+}
+#pill-text.warn {
+    color: rgba(255, 230, 173, 0.96);
+}
+spinner#pill-spinner {
+    color: rgba(140, 184, 255, 0.96);
+}
+"""
+
+
+class DictatePill:
+    def __init__(self):
+        self.state = "hidden"
+        self.text = ""
+        self.level = 0.0
+        self.smooth_level = 0.0
+        self.bars = [0.18] * NUM_BARS
+        self.monitor = None
+        self.phase = 0.0
+        self.hide_timer_id = None
+        self.anim_timer_id = None
+        self.transcribe_watchdog_id = None
+        self.active_sid = None
+        self.target_xy = None
+        self.pill_w = MIN_WIDTH
+        self.pill_h = MIN_HEIGHT
+
+        css = Gtk.CssProvider()
+        css.load_from_data(PILL_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.win.set_name("dictate-pill-win")
+        self.win.set_title("Mitthu")
+        self.win.set_icon_name("mitthu")
+        self.win.set_wmclass("mitthu", "Mitthu")
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_accept_focus(False)
+        self.win.set_focus_on_map(False)
+        self.win.set_keep_above(True)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        self.win.set_app_paintable(True)
+        self.win.stick()
+        self.win.connect("map-event", self._on_map_event)
+
+        screen = self.win.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.win.set_visual(visual)
+
+        self.pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.pill_box.set_name("pill-box")
+        self.pill_box.set_size_request(MIN_WIDTH, MIN_HEIGHT)
+        self.pill_box.set_valign(Gtk.Align.CENTER)
+        self.win.add(self.pill_box)
+
+        # Recording indicator (dot + 7 waveform bars)
+        self.rec_dot = Gtk.Box()
+        self.rec_dot.set_name("rec-dot")
+        self.rec_dot.set_size_request(10, 10)
+        self.rec_dot.set_valign(Gtk.Align.CENTER)
+        self.pill_box.pack_start(self.rec_dot, False, False, 0)
+
+        self.wave_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        self.wave_box.set_valign(Gtk.Align.CENTER)
+        self.wave_box.set_size_request(NUM_BARS * 3 + (NUM_BARS - 1) * 3, 24)
+        self.bar_widgets = []
+        for _ in range(NUM_BARS):
+            b = Gtk.Box()
+            b.set_name("wave-bar")
+            b.set_valign(Gtk.Align.CENTER)
+            b.set_size_request(3, 5)
+            self.wave_box.pack_start(b, False, False, 0)
+            self.bar_widgets.append(b)
+        self.pill_box.pack_start(self.wave_box, False, False, 0)
+
+        # Transcribing spinner
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_name("pill-spinner")
+        self.spinner.set_size_request(16, 16)
+        self.spinner.set_valign(Gtk.Align.CENTER)
+        self.pill_box.pack_start(self.spinner, False, False, 0)
+
+        # Status glyph for done / learned / warn
+        self.icon_label = Gtk.Label()
+        self.icon_label.set_name("status-icon")
+        self.icon_label.set_valign(Gtk.Align.CENTER)
+        self.pill_box.pack_start(self.icon_label, False, False, 0)
+
+        # Live text label (wraps up to MAX_LINES, left-trimmed in Python so newest words stay visible)
+        self.text_label = Gtk.Label()
+        self.text_label.set_name("pill-text")
+        self.text_label.set_xalign(0.0)
+        self.text_label.set_valign(Gtk.Align.CENTER)
+        self.text_label.set_line_wrap(True)
+        self.text_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.text_label.set_ellipsize(Pango.EllipsizeMode.NONE)
+        self.text_label.set_max_width_chars(90)
+        self.pill_box.pack_start(self.text_label, True, True, 0)
+        self.pill_box.show_all()
+
+        self._running = True
+        self._server = None
+        self._sock_thread = threading.Thread(target=self._socket_loop, daemon=True)
+        self._sock_thread.start()
+
+    def _resolve_monitor(self, mon_arg=None):
+        if mon_arg and len(mon_arg) == 4:
+            return tuple(int(v) for v in mon_arg)
+        if self.monitor is not None:
+            return self.monitor
+        d = Gdk.Display.get_default()
+        if d is not None:
+            m = d.get_primary_monitor() or (d.get_monitor(0) if d.get_n_monitors() > 0 else None)
+            if m is not None:
+                g = m.get_geometry()
+                return (g.x, g.y, g.width, g.height)
+        return (0, 0, 1920, 1080)
+
+    def _apply_state_visuals(self):
+        ctx_box = self.pill_box.get_style_context()
+        ctx_icon = self.icon_label.get_style_context()
+        ctx_txt = self.text_label.get_style_context()
+        for cls in ("recording", "transcribing", "done", "learned", "warn", "muted"):
+            ctx_box.remove_class(cls)
+            ctx_icon.remove_class(cls)
+            ctx_txt.remove_class(cls)
+
+        if self.state in ("recording", "transcribing", "done", "learned", "warn"):
+            ctx_box.add_class(self.state)
+
+        self.rec_dot.set_visible(self.state == "recording")
+        self.wave_box.set_visible(self.state == "recording")
+        if self.state == "transcribing":
+            self.spinner.set_visible(True)
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+            self.spinner.set_visible(False)
+
+        if self.state == "done":
+            self.icon_label.set_text("✓")
+            ctx_icon.add_class("done")
+            ctx_txt.add_class("done")
+            self.icon_label.set_visible(True)
+        elif self.state == "learned":
+            self.icon_label.set_text("✦")
+            ctx_icon.add_class("learned")
+            ctx_txt.add_class("learned")
+            self.icon_label.set_visible(True)
+        elif self.state == "warn":
+            self.icon_label.set_text("!")
+            ctx_icon.add_class("warn")
+            ctx_txt.add_class("warn")
+            self.icon_label.set_visible(True)
+        else:
+            self.icon_label.set_visible(False)
+            if self.text in ("Listening…", "Transcribing…"):
+                ctx_txt.add_class("muted")
+
+    def _layout_text_and_size(self, max_pill_w):
+        raw_text = self.text or ""
+        left_pad = 104 if self.state == "recording" else 64
+        right_pad = 22
+        layout = self.text_label.create_pango_layout(raw_text)
+        tw, _ = layout.get_pixel_size()
+        if left_pad + tw + right_pad <= max_pill_w:
+            pill_w = max(MIN_WIDTH, left_pad + tw + right_pad)
+            return (raw_text, pill_w, MIN_HEIGHT, max(60, tw + 8))
+
+        pill_w = max_pill_w
+        text_area_w = max(120, pill_w - left_pad - right_pad)
+        layout.set_width(text_area_w * Pango.SCALE)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        display_text = raw_text
+
+        if layout.get_line_count() > MAX_LINES:
+            words = raw_text.split()
+            if len(words) > 1:
+                lo, hi = 1, len(words)
+                best = "… " + words[-1]
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand = "… " + " ".join(words[mid:])
+                    layout.set_text(cand, -1)
+                    if layout.get_line_count() <= MAX_LINES:
+                        best = cand
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                display_text = best
+            layout.set_text(display_text, -1)
+            # Fallback character trim if a single very long token still overflows
+            if layout.get_line_count() > MAX_LINES:
+                chars = display_text.lstrip("… ")
+                lo, hi = 1, len(chars)
+                best = "…" + chars[-1:]
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand = "…" + chars[mid:]
+                    layout.set_text(cand, -1)
+                    if layout.get_line_count() <= MAX_LINES:
+                        best = cand
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                display_text = best
+                layout.set_text(display_text, -1)
+
+        _, text_h = layout.get_pixel_size()
+        pill_h = max(MIN_HEIGHT, min(MAX_HEIGHT, text_h + 22))
+        return (display_text, pill_w, pill_h, text_area_w)
+
+    def _on_map_event(self, *_args):
+        self._reassert_pos()
+        return False
+
+    def _reassert_pos(self):
+        if self.target_xy is not None and self.state != "hidden":
+            self.win.move(self.target_xy[0], self.target_xy[1])
+        return False
+
+    def _position_window(self):
+        mx, my, mw, mh = self._resolve_monitor()
+        max_for_mon = max(MIN_WIDTH, min(MAX_WIDTH, mw - 48))
+        display_text, self.pill_w, self.pill_h, text_area_w = self._layout_text_and_size(max_for_mon)
+        self.text_label.set_text(display_text)
+        self.text_label.set_size_request(text_area_w, -1)
+        x = mx + (mw - self.pill_w) // 2
+        y = my + mh - self.pill_h - BOTTOM_MARGIN
+        self.target_xy = (x, y)
+        self.pill_box.set_size_request(self.pill_w, self.pill_h)
+        self.win.set_size_request(self.pill_w, self.pill_h)
+        self.win.resize(self.pill_w, self.pill_h)
+        self.win.move(x, y)
+
+    def _cancel_hide_timer(self):
+        if self.hide_timer_id is not None:
+            GLib.source_remove(self.hide_timer_id)
+            self.hide_timer_id = None
+
+    def _cancel_watchdog(self):
+        if self.transcribe_watchdog_id is not None:
+            GLib.source_remove(self.transcribe_watchdog_id)
+            self.transcribe_watchdog_id = None
+
+    def _arm_transcribe_watchdog(self):
+        self._cancel_watchdog()
+        self.transcribe_watchdog_id = GLib.timeout_add(TRANSCRIBE_WATCHDOG_MS, self._watchdog_hide)
+
+    def _watchdog_hide(self):
+        self.transcribe_watchdog_id = None
+        if self.state == "transcribing":
+            self.text = "Still transcribing…"
+            self._show_window()
+            self.transcribe_watchdog_id = GLib.timeout_add(
+                TRANSCRIBE_WATCHDOG_HARD_MS, self._watchdog_hide_hard
+            )
+        return False
+
+    def _watchdog_hide_hard(self):
+        self.transcribe_watchdog_id = None
+        if self.state == "transcribing":
+            self._hide_now()
+        return False
+
+    def _schedule_hide(self, ms):
+        self._cancel_hide_timer()
+        self.hide_timer_id = GLib.timeout_add(int(ms), self._hide_now)
+
+    def _hide_now(self):
+        self.hide_timer_id = None
+        self._cancel_watchdog()
+        self.state = "hidden"
+        self.spinner.stop()
+        self.win.hide()
+        self._stop_anim()
+        return False
+
+    def _start_anim(self):
+        if self.anim_timer_id is None:
+            self.anim_timer_id = GLib.timeout_add(50, self._tick)
+
+    def _stop_anim(self):
+        if self.anim_timer_id is not None:
+            GLib.source_remove(self.anim_timer_id)
+            self.anim_timer_id = None
+
+    def _tick(self):
+        if self.state == "hidden":
+            self.anim_timer_id = None
+            return False
+        self.phase += 0.28
+        self.smooth_level += (self.level - self.smooth_level) * 0.45
+        if self.state == "recording":
+            for i, bw in enumerate(self.bar_widgets):
+                center_weight = 1.0 - abs(i - (NUM_BARS - 1) / 2.0) / ((NUM_BARS + 1) / 2.0)
+                wave = 0.45 + 0.55 * math.sin(self.phase * 1.4 + i * 0.9)
+                target = 0.18 + self.smooth_level * (0.48 + 0.42 * center_weight) * wave
+                self.bars[i] += (min(1.0, max(0.16, target)) - self.bars[i]) * 0.5
+                bh = max(4, int(self.bars[i] * 22))
+                bw.set_size_request(3, bh)
+            self.rec_dot.set_opacity(0.60 + 0.40 * (0.5 + 0.5 * math.sin(self.phase * 1.1)))
+        self.level *= 0.86
+        return True
+
+    def _show_window(self):
+        self._apply_state_visuals()
+        self._position_window()
+        self.win.show()
+        self._reassert_pos()
+        GLib.idle_add(self._reassert_pos)
+        self._start_anim()
+
+    def handle_msg(self, msg):
+        cmd = msg.get("cmd")
+        sid = msg.get("sid")
+
+        if cmd in ("level", "update", "done", "hide"):
+            if sid is not None and self.active_sid is not None and sid != self.active_sid:
+                return False
+
+        if "monitor" in msg and msg["monitor"]:
+            self.monitor = self._resolve_monitor(msg["monitor"])
+
+        if cmd == "show":
+            self.active_sid = sid
+            self._cancel_hide_timer()
+            self._cancel_watchdog()
+            self.state = msg.get("state", "recording")
+            self.text = str(msg.get("text", "Listening…"))
+            self._show_window()
+        elif cmd == "level":
+            try:
+                self.level = max(0.0, min(1.0, float(msg.get("level", 0.0))))
+            except (TypeError, ValueError):
+                pass
+        elif cmd == "update":
+            self._cancel_hide_timer()
+            if msg.get("state"):
+                self.state = str(msg["state"])
+            if self.state == "transcribing":
+                self._arm_transcribe_watchdog()
+            else:
+                self._cancel_watchdog()
+            if "text" in msg and msg["text"] is not None:
+                self.text = str(msg["text"]).replace("\n", " ").strip()
+            self._show_window()
+        elif cmd == "done":
+            self._cancel_watchdog()
+            self.state = "done"
+            self.text = str(msg.get("text", "Inserted")).replace("\n", " ").strip() or "Inserted"
+            self._show_window()
+            self._schedule_hide(msg.get("ms", 1100))
+        elif cmd == "toast":
+            self._cancel_watchdog()
+            kind = msg.get("kind", "learned")
+            self.state = "learned" if kind == "learned" else "warn"
+            self.text = str(msg.get("text", "")).replace("\n", " ").strip()
+            if not self.text:
+                return False
+            self._show_window()
+            self._schedule_hide(msg.get("ms", 2600))
+        elif cmd == "hide":
+            self._cancel_hide_timer()
+            self._cancel_watchdog()
+            self._hide_now()
+        return False
+
+    def _socket_loop(self):
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
+        try:
+            if os.path.exists(SOCK_PATH):
+                os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK_PATH)
+        os.chmod(SOCK_PATH, 0o600)
+        srv.listen(16)
+        srv.settimeout(0.5)
+        self._server = srv
+        while self._running:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _handle_conn(self, conn):
+        try:
+            conn.settimeout(2.0)
+            buf = b""
+            while self._running:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line.decode("utf-8"))
+                        if isinstance(msg, dict):
+                            GLib.idle_add(self.handle_msg, msg)
+                    except Exception:
+                        pass
+            if buf.strip():
+                try:
+                    msg = json.loads(buf.decode("utf-8"))
+                    if isinstance(msg, dict):
+                        GLib.idle_add(self.handle_msg, msg)
+                except Exception:
+                    pass
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        self._running = False
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+        try:
+            if os.path.exists(SOCK_PATH):
+                os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+        Gtk.main_quit()
+
+
+def main():
+    GLib.set_prgname("mitthu")
+    GLib.set_application_name("Mitthu")
+    pill = DictatePill()
+
+    def _sig(*args):
+        GLib.idle_add(pill.stop)
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

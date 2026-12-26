@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+MITTHU_BIN="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+set -euo pipefail
+
+SVC="mitthu-rode.service"
+LOG="${XDG_RUNTIME_DIR:-/tmp}/dictate/rode.log"
+DAEMON="$MITTHU_BIN/dictate-rode"
+
+cmd="${1:-status}"
+
+show_status() {
+  local state node
+  state=$(systemctl --user is-active "$SVC" 2>/dev/null || true)
+  echo "service: ${state:-inactive}"
+  node=$(pw-link -o 2>/dev/null | grep -E '^alsa_input\..*Wireless_GO_II_RX.*:capture_FL$' | head -n1 | sed 's/:capture_FL$//' || true)
+  echo "rode_rx: ${node:-not connected}"
+  if [[ -f "$LOG" ]]; then
+    echo "--- recent log ---"
+    tail -n 5 "$LOG"
+  fi
+}
+
+case "$cmd" in
+  on|start)
+    systemctl --user start "$SVC"
+    sleep 1
+    show_status
+    ;;
+  off|stop)
+    systemctl --user stop "$SVC"
+    show_status
+    ;;
+  restart)
+    systemctl --user restart "$SVC"
+    sleep 1
+    show_status
+    ;;
+  status)
+    show_status
+    ;;
+  meter|debug)
+    was_active=0
+    if systemctl --user is-active --quiet "$SVC" 2>/dev/null; then
+      was_active=1
+      echo "Pausing $SVC while metering (Ctrl+C to exit)..."
+      systemctl --user stop "$SVC"
+    fi
+    cleanup() {
+      if (( was_active == 1 )); then
+        echo "Resuming $SVC..."
+        systemctl --user start "$SVC"
+      fi
+    }
+    trap cleanup EXIT
+    "$DAEMON" --debug
+    ;;
+  *)
+    echo "Usage: rode-dictate {on|off|restart|status|meter}"
+    exit 1
+    ;;
+esac

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.env
+*.wav
+*.pcm
+*.log
+*.bin
+*.gguf
+*.sqlite*
+settings.json
+words.txt
+replacements.txt
+learned*.json

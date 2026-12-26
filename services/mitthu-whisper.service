@@ -1,0 +1,11 @@
+[Unit]
+Description=Persistent local whisper.cpp STT server for mitthu fallback
+After=default.target
+
+[Service]
+ExecStart=%h/.local/share/mitthu/whisper.cpp/build/bin/whisper-server --host 127.0.0.1 --port 8178 --inference-path /inference -m %h/.local/share/mitthu/whisper.cpp/models/ggml-small-q5_1.bin -l auto -t 8 -mc 0 --no-timestamps --no-fallback --best-of 1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

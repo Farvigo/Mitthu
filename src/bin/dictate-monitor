@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Print active cursor display geometry 'x y w h' on GNOME Wayland (no pycairo needed)."""
+import os
+import sys
+
+os.environ["GDK_BACKEND"] = "wayland"
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+
+def main():
+    printed = False
+
+    def emit(geom):
+        nonlocal printed
+        if not printed and geom is not None:
+            printed = True
+            print(f"{geom.x} {geom.y} {geom.width} {geom.height}", flush=True)
+
+    def fallback():
+        if not printed:
+            d = Gdk.Display.get_default()
+            if d is not None:
+                m = d.get_primary_monitor() or (d.get_monitor(0) if d.get_n_monitors() > 0 else None)
+                if m is not None:
+                    emit(m.get_geometry())
+        Gtk.main_quit()
+        return False
+
+    css = Gtk.CssProvider()
+    css.load_from_data(b"window { background-color: rgba(0, 0, 0, 0); }")
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    w = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    w.set_decorated(False)
+    w.set_accept_focus(False)
+    w.set_focus_on_map(False)
+    w.set_skip_taskbar_hint(True)
+    w.set_skip_pager_hint(True)
+    w.set_default_size(1, 1)
+    w.set_app_paintable(True)
+    visual = w.get_screen().get_rgba_visual()
+    if visual is not None:
+        w.set_visual(visual)
+
+    def check():
+        gw = w.get_window()
+        d = Gdk.Display.get_default()
+        if gw is not None and d is not None:
+            m = d.get_monitor_at_window(gw)
+            if m is not None:
+                emit(m.get_geometry())
+                Gtk.main_quit()
+                return False
+        fallback()
+        return False
+
+    scheduled = False
+
+    def schedule_check(delay_ms):
+        nonlocal scheduled
+        if not scheduled and not printed:
+            scheduled = True
+            GLib.timeout_add(delay_ms, check)
+
+    w.connect("configure-event", lambda *a: schedule_check(25) or False)
+    w.connect("map-event", lambda *a: schedule_check(60) or False)
+    w.show_all()
+    GLib.timeout_add(600, fallback)
+    Gtk.main()
+    return 0 if printed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
