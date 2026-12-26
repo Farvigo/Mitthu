@@ -152,6 +152,12 @@ class DictatePill:
         self.pill_box.set_valign(Gtk.Align.CENTER)
         self.win.add(self.pill_box)
 
+        # Mitthu branding stays visible across preview states.
+        self.brand_icon = Gtk.Image.new_from_icon_name("mitthu", Gtk.IconSize.DND)
+        self.brand_icon.set_pixel_size(24)
+        self.brand_icon.set_valign(Gtk.Align.CENTER)
+        self.pill_box.pack_start(self.brand_icon, False, False, 0)
+
         # Recording indicator (dot + 7 waveform bars)
         self.rec_dot = Gtk.Box()
         self.rec_dot.set_name("rec-dot")
@@ -258,7 +264,7 @@ class DictatePill:
 
     def _layout_text_and_size(self, max_pill_w):
         raw_text = self.text or ""
-        left_pad = 104 if self.state == "recording" else 64
+        left_pad = 138 if self.state == "recording" else 98
         right_pad = 22
         layout = self.text_label.create_pango_layout(raw_text)
         tw, _ = layout.get_pixel_size()
