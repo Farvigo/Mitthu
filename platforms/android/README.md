@@ -9,6 +9,6 @@ cd platforms/android
 gradle :app:assembleDebug
 ```
 
-Install the resulting debug APK on a test device. Open Mitthu, grant microphone permission, enable the keyboard, then select it in a text field. Password fields disable dictation. Recognition results are committed only to the field that started the session.
+Install the resulting debug APK on a test device. Open Mitthu, grant microphone permission, enable the keyboard, then select it in a text field. Password fields disable dictation. Session tokens discard late recognition callbacks after the editor changes. An optional experimental Roman Hindi setting uses Android ICU transliteration and may need manual spelling corrections.
 
 This prototype has not been built or tested on Android. Device testing, accessibility review, language-pack setup and release signing remain pending.

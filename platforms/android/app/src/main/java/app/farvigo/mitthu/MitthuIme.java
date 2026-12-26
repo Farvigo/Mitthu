@@ -18,7 +18,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.regex.Pattern;
 
-public class MitthuIme extends InputMethodService implements RecognitionListener {
+public class MitthuIme extends InputMethodService {
     private SpeechRecognizer recognizer;
     private Button button;
     private TextView status;
@@ -27,6 +27,7 @@ public class MitthuIme extends InputMethodService implements RecognitionListener
     private boolean sensitive;
     private long fieldGeneration;
     private long listeningGeneration;
+    private long recognitionToken;
     private static final Pattern FILLERS = Pattern.compile(
         "(?i)(?<![\\p{L}\\p{N}_])(?:um+|uh+|erm+|mmm+|hmm+)(?![\\p{L}\\p{N}_])[,.!?…]*");
 
@@ -96,10 +97,36 @@ public class MitthuIme extends InputMethodService implements RecognitionListener
             update("On-device recognition unavailable");
             return;
         }
-        if (recognizer == null) {
-            recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
-            recognizer.setRecognitionListener(this);
-        }
+        // Each recognition owns a listener. Late callbacks from a cancelled
+        // session must never commit into a newer editor.
+        cancelRecognition();
+        final long token = ++recognitionToken;
+        recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+        recognizer.setRecognitionListener(new RecognitionListener() {
+            private boolean current() { return token == recognitionToken; }
+            @Override public void onResults(Bundle results) {
+                if (current()) finishRecognition(results);
+            }
+            @Override public void onError(int error) {
+                if (current()) {
+                    cancelRecognition();
+                    update("Recognition unavailable or interrupted");
+                }
+            }
+            @Override public void onReadyForSpeech(Bundle params) {}
+            @Override public void onBeginningOfSpeech() {}
+            @Override public void onRmsChanged(float rms) {}
+            @Override public void onBufferReceived(byte[] buffer) {}
+            @Override public void onEndOfSpeech() {
+                if (current()) {
+                    listening = false;
+                    processing = true;
+                    update("Transcribing…");
+                }
+            }
+            @Override public void onPartialResults(Bundle partial) {}
+            @Override public void onEvent(int event, Bundle params) {}
+        });
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,
@@ -111,6 +138,7 @@ public class MitthuIme extends InputMethodService implements RecognitionListener
     }
 
     private void cancelRecognition() {
+        recognitionToken++;
         listening = false;
         processing = false;
         if (recognizer != null) {
@@ -131,7 +159,7 @@ public class MitthuIme extends InputMethodService implements RecognitionListener
         super.onDestroy();
     }
 
-    @Override public void onResults(Bundle results) {
+    private void finishRecognition(Bundle results) {
         listening = false;
         processing = false;
         if (!sensitive && listeningGeneration == fieldGeneration) {
@@ -139,17 +167,14 @@ public class MitthuIme extends InputMethodService implements RecognitionListener
             InputConnection connection = getCurrentInputConnection();
             if (matches != null && !matches.isEmpty() && connection != null) {
                 String text = polish(matches.get(0));
+                if (getSharedPreferences("settings", MODE_PRIVATE).getBoolean("roman", false)) {
+                    text = android.icu.text.Transliterator.getInstance("Devanagari-Latin; Latin-ASCII")
+                        .transliterate(text);
+                }
                 if (!text.isEmpty()) connection.commitText(text, 1);
             }
         }
+        cancelRecognition();
         update("Ready");
     }
-    @Override public void onError(int error) { listening = false; processing = false; update("Recognition unavailable or interrupted"); }
-    @Override public void onReadyForSpeech(Bundle params) {}
-    @Override public void onBeginningOfSpeech() {}
-    @Override public void onRmsChanged(float rms) {}
-    @Override public void onBufferReceived(byte[] buffer) {}
-    @Override public void onEndOfSpeech() { listening = false; processing = true; update("Transcribing…"); }
-    @Override public void onPartialResults(Bundle partial) {}
-    @Override public void onEvent(int event, Bundle params) {}
 }

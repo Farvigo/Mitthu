@@ -196,9 +196,9 @@ class DictatePill:
         self.text_label.set_name("pill-text")
         self.text_label.set_xalign(0.0)
         self.text_label.set_valign(Gtk.Align.CENTER)
-        self.text_label.set_line_wrap(True)
-        self.text_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.text_label.set_ellipsize(Pango.EllipsizeMode.NONE)
+        # Keep the toplevel's requisition stable as preview text changes.
+        self.text_label.set_line_wrap(False)
+        self.text_label.set_ellipsize(Pango.EllipsizeMode.START)
         self.text_label.set_max_width_chars(90)
         self.pill_box.pack_start(self.text_label, True, True, 0)
         self.pill_box.show_all()
@@ -334,10 +334,10 @@ class DictatePill:
 
     def _position_window(self):
         mx, my, mw, mh = self._resolve_monitor()
-        max_for_mon = max(MIN_WIDTH, min(MAX_WIDTH, mw - 48))
-        display_text, self.pill_w, self.pill_h, text_area_w = self._layout_text_and_size(max_for_mon)
-        self.text_label.set_text(display_text)
-        self.text_label.set_size_request(text_area_w, -1)
+        self.pill_w = max(MIN_WIDTH, min(560, mw - 48))
+        self.pill_h = 60
+        self.text_label.set_text(self.text)
+        self.text_label.set_size_request(max(60, self.pill_w - 170), -1)
         x = mx + (mw - self.pill_w) // 2
         y = my + mh - self.pill_h - BOTTOM_MARGIN
         self.target_xy = (x, y)
@@ -418,10 +418,14 @@ class DictatePill:
 
     def _show_window(self):
         self._apply_state_visuals()
-        self._position_window()
-        self.win.show()
-        self._reassert_pos()
-        GLib.idle_add(self._reassert_pos)
+        self.text_label.set_text(self.text)
+        # Reposition only when mapping a new session. Repeated resize/move
+        # requests during preview updates disturb XWayland window managers.
+        if not self.win.get_visible():
+            self._position_window()
+            self.win.show()
+            self._reassert_pos()
+            GLib.idle_add(self._reassert_pos)
         self._start_anim()
 
     def handle_msg(self, msg):

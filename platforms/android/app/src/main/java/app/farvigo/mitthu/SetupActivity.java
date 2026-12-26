@@ -9,6 +9,7 @@ import android.provider.Settings;
 import android.speech.SpeechRecognizer;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -46,6 +47,12 @@ public class SetupActivity extends Activity {
                 getSharedPreferences("settings", MODE_PRIVATE).edit().putString("language", tags[id-100]).apply();
         });
         layout.addView(group);
+        CheckBox roman = new CheckBox(this);
+        roman.setText("Roman Hindi output (experimental)");
+        roman.setChecked(getSharedPreferences("settings", MODE_PRIVATE).getBoolean("roman", false));
+        roman.setOnCheckedChangeListener((view, checked) ->
+            getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("roman", checked).apply());
+        layout.addView(roman);
         Button enable = new Button(this);
         enable.setText("Enable Mitthu keyboard");
         enable.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));

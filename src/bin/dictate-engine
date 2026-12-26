@@ -25,7 +25,7 @@ CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".c
 WORDS_PATH = os.path.join(CONF_DIR, "words.txt")
 FIXES_PATH = os.path.join(CONF_DIR, "replacements.txt")
 PROVIDERS_ENV_PATH = os.path.join(CONF_DIR, "providers.env")
-DEVA2ROMAN = os.environ.get("MITTHU_DEVA2ROMAN", "")
+DEVA2ROMAN = os.environ.get("MITTHU_DEVA2ROMAN") or os.path.join(HOME, ".local", "bin", "deva2roman")
 WHISPER_DIR = os.environ.get("MITTHU_WHISPER_DIR", os.path.join(HOME, ".local", "share", "mitthu", "whisper.cpp"))
 WHISPER_BIN = os.path.join(WHISPER_DIR, "build", "bin", "whisper-cli")
 MODEL_SMALL = os.environ.get("MITTHU_WHISPER_MODEL", os.path.join(WHISPER_DIR, "models", "ggml-small-q5_1.bin"))
@@ -776,38 +776,72 @@ def _normalize_for_ydotool(text):
     return text.translate(table)
 
 
+def active_window_identity():
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mitthu-focus.py")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/python3", helper], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=3, check=False,
+        )
+        return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def copy_to_clipboard(text):
     try:
-        subprocess.run(["wl-copy"], input=text, text=True, check=False, timeout=2)
-        return True
+        result = subprocess.run(["wl-copy"], input=text, text=True, check=False, timeout=2)
+        return result.returncode == 0
     except Exception:
         return False
 
 
-def type_text(text):
+def restore_window(identity):
+    if not identity:
+        return False
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mitthu-focus.py")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/python3", helper, "--focus", identity],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+        )
+        if result.returncode == 0:
+            for _ in range(5):
+                time.sleep(0.1)
+                if active_window_identity() == identity:
+                    return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
+def type_text(text, target_identity):
+    # Paste once to preserve Unicode and avoid browser shortcuts from typed letters.
+    if not copy_to_clipboard(text):
+        log("clipboard copy failed; insertion skipped")
+        return False
+    if not target_identity:
+        log("no original window identity; insertion skipped")
+        return False
+    if active_window_identity() != target_identity and not restore_window(target_identity):
+        log("original window unavailable; text left on clipboard")
+        return False
+    if active_window_identity() != target_identity:
+        log("focus changed before paste; text left on clipboard")
+        return False
     env = os.environ.copy()
     env["YDOTOOL_SOCKET"] = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), ".ydotool_socket")
-    ydo_text = _normalize_for_ydotool(text)
-    timeout = min(120.0, max(15.0, 8.0 + len(text) * 0.04))
     try:
-        r = subprocess.run(
-            ["ydotool", "type", "--key-delay", "2", "--", ydo_text],
-            env=env,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
+        result = subprocess.run(
+            ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
         )
-        if r.returncode != 0:
-            log(f"ydotool error: {r.stderr.strip()[:200]}")
-            copy_to_clipboard(text)
-            log("copied text to clipboard after ydotool error")
-            return False
-        return True
-    except Exception as exc:
-        log(f"ydotool exception: {type(exc).__name__}")
-        copy_to_clipboard(text)
-        log("copied text to clipboard after ydotool exception")
-        return False
+        if result.returncode == 0:
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    log("paste shortcut failed; text left on clipboard")
+    return False
 
 
 def write_session_state(pid, sid, phase, started=None):
@@ -924,6 +958,7 @@ def run_session():
     if not args.wav:
         _TEMP_WAV_PATH = wav_path
 
+    target_identity = active_window_identity()
     monitor = parse_monitor(args.monitor)
     monitor_holder = [monitor]
     lang = os.environ.get("DICTATE_LANG", "auto")
@@ -1338,7 +1373,7 @@ def run_session():
                 send_pill({"cmd": "hide", "sid": session_id})
             return 0
 
-        text = polish_local(postprocess_basic(raw_text, repls))
+        text = postprocess_basic(raw_text, repls)
 
         if text and text.lower() not in ("you", "you."):
             # Smart Polish uses Groq only when cloud use is allowed (never in offline mode).
@@ -1369,7 +1404,7 @@ def run_session():
             return 0
 
         set_phase("typing")
-        typed_ok = type_text(text)
+        typed_ok = type_text(text, target_identity)
         set_phase("done")
         short = text if len(text) <= 58 else "…" + text[-57:]
         if pill_ok:
@@ -1380,7 +1415,7 @@ def run_session():
                     "cmd": "toast",
                     "sid": session_id,
                     "kind": "warn",
-                    "text": "Copied — press Ctrl+V",
+                    "text": "Check clipboard and paste manually",
                     "monitor": monitor_holder[0],
                     "ms": 2600,
                 })
