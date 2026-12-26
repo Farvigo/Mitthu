@@ -17,17 +17,8 @@ ENGINE="$MITTHU_BIN/dictate-engine"
 
 log() { echo "$(date +%T) $*" >> "$LOG"; }
 
-players() { busctl --user list --no-legend 2>/dev/null | awk '{print $1}' | grep '^org.mpris.MediaPlayer2\.'; }
 pause_media() {
-  touch "$PAUSED"
-  chmod 600 "$PAUSED" 2>/dev/null || true
-  for p in $(players); do
-    st=$(busctl --user get-property "$p" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)
-    if [[ $st == *Playing* ]]; then
-      grep -qxF "$p" "$PAUSED" 2>/dev/null || echo "$p" >> "$PAUSED"
-      busctl --user call "$p" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Pause >/dev/null 2>&1 || true
-    fi
-  done
+  python3 "$MITTHU_BIN/dictate_media.py" pause >/dev/null 2>&1 || log "media pause failed"
 }
 
 # Ignore a second trigger within 0.7s (key auto-repeat / double fire)
@@ -77,8 +68,14 @@ rm -f "$PID" "$STATE" "$DIR/rec.wav"
 args=(--pid-file "$PID")
 [[ -n "${DICTATE_TARGET:-}" ]] && args+=(--target "$DICTATE_TARGET")
 nohup "$ENGINE" "${args[@]}" </dev/null >/dev/null 2>&1 9>&- &
+engine_pid=$!
 # Wait briefly so $PID exists before releasing the launch lock
 for _ in 1 2 3 4 5 6; do
   [[ -f "$PID" ]] && break
   sleep 0.05
 done
+
+# If startup failed before the engine acquired its lock, recover paused media.
+if ! kill -0 "$engine_pid" 2>/dev/null && [[ ! -f "$PID" ]]; then
+  python3 "$MITTHU_BIN/dictate_media.py" resume >/dev/null 2>&1 || log "media resume failed"
+fi

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="${MITTHU_WHISPER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mitthu/whisper.cpp}"
+server="${MITTHU_WHISPER_SERVER:-$root/build/bin/whisper-server}"
+model="${MITTHU_WHISPER_MODEL:-$root/models/ggml-small-q5_1.bin}"
+if [[ ! -x "$server" || ! -f "$model" ]]; then
+  printf 'Mitthu: configure the local Whisper server and model paths.\n' >&2
+  exit 1
+fi
+exec "$server" --host 127.0.0.1 --port 8178 --inference-path /inference \
+  -m "$model" -l auto -t "${MITTHU_WHISPER_THREADS:-8}" -mc 0 --no-timestamps --no-fallback --best-of 1

@@ -208,14 +208,22 @@ class DictatePill:
         self._sock_thread = threading.Thread(target=self._socket_loop, daemon=True)
         self._sock_thread.start()
 
-    def _resolve_monitor(self, mon_arg=None):
+    def _resolve_monitor(self, mon_arg=None, use_pointer=False):
         if mon_arg and len(mon_arg) == 4:
             return tuple(int(v) for v in mon_arg)
         if self.monitor is not None:
             return self.monitor
         d = Gdk.Display.get_default()
         if d is not None:
-            m = d.get_primary_monitor() or (d.get_monitor(0) if d.get_n_monitors() > 0 else None)
+            m = None
+            if use_pointer:
+                try:
+                    pointer = d.get_default_seat().get_pointer()
+                    _screen, x, y = pointer.get_position()
+                    m = d.get_monitor_at_point(x, y)
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
+            m = m or d.get_primary_monitor() or (d.get_monitor(0) if d.get_n_monitors() > 0 else None)
             if m is not None:
                 g = m.get_geometry()
                 return (g.x, g.y, g.width, g.height)
@@ -424,10 +432,9 @@ class DictatePill:
             if sid is not None and self.active_sid is not None and sid != self.active_sid:
                 return False
 
-        if "monitor" in msg and msg["monitor"]:
-            self.monitor = self._resolve_monitor(msg["monitor"])
-
         if cmd == "show":
+            self.monitor = None
+            self.monitor = self._resolve_monitor(msg.get("monitor"), use_pointer=True)
             self.active_sid = sid
             self._cancel_hide_timer()
             self._cancel_watchdog()

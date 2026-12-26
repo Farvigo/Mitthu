@@ -28,7 +28,7 @@ PROVIDERS_ENV_PATH = os.path.join(CONF_DIR, "providers.env")
 DEVA2ROMAN = os.environ.get("MITTHU_DEVA2ROMAN", "")
 WHISPER_DIR = os.environ.get("MITTHU_WHISPER_DIR", os.path.join(HOME, ".local", "share", "mitthu", "whisper.cpp"))
 WHISPER_BIN = os.path.join(WHISPER_DIR, "build", "bin", "whisper-cli")
-MODEL_SMALL = os.path.join(WHISPER_DIR, "models", "ggml-small-q5_1.bin")
+MODEL_SMALL = os.environ.get("MITTHU_WHISPER_MODEL", os.path.join(WHISPER_DIR, "models", "ggml-small-q5_1.bin"))
 MODEL_BASE = os.path.join(WHISPER_DIR, "models", "ggml-base.en.bin")
 
 RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu")
@@ -633,6 +633,22 @@ def apply_replacements(text, repls):
     return text
 
 
+def polish_local(text):
+    """Remove isolated hesitation sounds and repair obvious pause breaks."""
+    if not text:
+        return text
+    # Match complete filler tokens only, preserving words containing them.
+    text = re.sub(r"(?<![\w])(?:um+|uh+|erm+|mmm+|hmm+)(?![\w])(?:[,.!?…]+)?", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+([,.;!?])", r"\1", text)
+    text = re.sub(r"([,;])\s*[,;]+", r"\1", text)
+    text = re.sub(r"^[,.;:!?…\s]+", "", text)
+    # A pause after a linking word often splits one clause.
+    text = re.sub(r"\b(and|but|or|because|so|to)[.,]\s+(?=[a-z])",
+                  r"\1 ", text, flags=re.IGNORECASE)
+    text = re.sub(r"[,;]\s*$", ".", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def postprocess_basic(raw, repls):
     t = clean_whisper_text(raw)
     t = run_deva2roman(t)
@@ -739,22 +755,9 @@ def smart_polish(text, api_key, words, model=None, timeout=4.5):
 
 
 def resume_media():
-    if not os.path.isfile(PAUSED_PATH):
-        return
-    try:
-        with open(PAUSED_PATH, "r", encoding="utf-8") as f:
-            players = [ln.strip() for ln in f if ln.strip()]
-        for p in players:
-            subprocess.call(
-                ["busctl", "--user", "call", p, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Play"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    finally:
-        try:
-            os.unlink(PAUSED_PATH)
-        except OSError:
-            pass
+    from dictate_media import resume
+    if not resume():
+        log("media resume pending")
 
 
 def _normalize_for_ydotool(text):
@@ -962,24 +965,8 @@ def run_session():
     proc = subprocess.Popen(pw_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     set_phase("recording")
 
-    def monitor_worker():
-        try:
-            out = subprocess.check_output([MONITOR_BIN], text=True, timeout=2.0).strip()
-            mon = parse_monitor(out)
-            if mon and pill_ok and not stop_event.is_set():
-                monitor_holder[0] = mon
-                send_pill({
-                    "cmd": "update",
-                    "sid": session_id,
-                    "state": "recording",
-                    "monitor": mon,
-                })
-        except Exception:
-            pass
-
-    if monitor is None and pill_ok and os.path.isfile(MONITOR_BIN):
-        threading.Thread(target=monitor_worker, daemon=True).start()
-
+    # The overlay chooses and locks its monitor when shown. Do not map a
+    # temporary Wayland window to discover monitor geometry.
     pcm_lock = threading.Lock()
     pcm_buf = bytearray()
     speech_seen = False
@@ -1011,7 +998,7 @@ def run_session():
             return
 
         if preview_mode == "local":
-            local_min_new = int(0.9 * BYTES_PER_SEC)
+            local_min_new = int(2.5 * BYTES_PER_SEC)
             commit_bytes = 7 * BYTES_PER_SEC
             overlap_bytes = int(0.5 * BYTES_PER_SEC)
             max_win_bytes = 9 * BYTES_PER_SEC
@@ -1020,7 +1007,7 @@ def run_session():
             window_start_bytes = 0
             first_wait = True
             while True:
-                wait_secs = 1.8 if first_wait else 2.0
+                wait_secs = 2.5 if first_wait else 5.0
                 first_wait = False
                 if stop_event.wait(wait_secs):
                     break
@@ -1351,7 +1338,7 @@ def run_session():
                 send_pill({"cmd": "hide", "sid": session_id})
             return 0
 
-        text = postprocess_basic(raw_text, repls)
+        text = polish_local(postprocess_basic(raw_text, repls))
 
         if text and text.lower() not in ("you", "you."):
             # Smart Polish uses Groq only when cloud use is allowed (never in offline mode).
