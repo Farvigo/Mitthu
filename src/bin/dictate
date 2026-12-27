@@ -3,13 +3,32 @@ MITTHU_BIN="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # Toggle mitthu: first run starts dictate-engine (pill, preview, recording); second run asks it to stop and type.
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mitthu"
 DIR="${XDG_RUNTIME_DIR:-/tmp}/dictate"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/mitthu-runtime-$(id -u)}/mitthu"
 umask 077
 mkdir -p "$DIR" "$CONF"
 chmod 700 "$DIR" 2>/dev/null || true
-set -a; [ -f "$CONF/settings.env" ] && . "$CONF/settings.env"; set +a
+# Read only the settings this wrapper needs; never execute settings.env.
+read_setting() {
+  local key="$1" line val=""
+  [[ -f "$CONF/settings.env" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ "$line" == "$key="* ]] || continue
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "$val" == \"*\" && "$val" == *\" ]]; then val="${val:1:-1}"; fi
+    if [[ "$val" == \'*\' && "$val" == *\' ]]; then val="${val:1:-1}"; fi
+    printf '%s' "$val"
+    return 0
+  done < "$CONF/settings.env"
+}
+[[ -n "${DICTATE_TARGET:-}" ]] || DICTATE_TARGET="$(read_setting DICTATE_TARGET)"
+[[ -n "${DICTATE_PAUSE_MEDIA:-}" ]] || DICTATE_PAUSE_MEDIA="$(read_setting DICTATE_PAUSE_MEDIA)"
+: "${DICTATE_PAUSE_MEDIA:=1}"
 touch "$CONF/words.txt" "$CONF/replacements.txt"
 PID="$DIR/rec.pid"
-STATE="$DIR/session.json"
+STATE="$STATE_DIR/session.json"
 SESSION_LOCK="$DIR/session.lock"
 LOG="$DIR/log"
 PAUSED="$DIR/paused"

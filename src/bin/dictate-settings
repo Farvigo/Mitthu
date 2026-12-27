@@ -26,7 +26,10 @@ from dictate_common import (
     write_settings,
 )
 
-LOG_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu", "log")
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "mitthu")
+LOG_PATH = os.path.join(RUNTIME_DIR, "log")
+FOCUS_LOG_PATH = os.path.join(RUNTIME_DIR, "focus.log")
+LEGACY_LOG_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), "dictate", "log")
 
 LANGS = [("auto", "Auto (Hindi + English + Hinglish)"), ("en", "English only"), ("hi", "Hindi only")]
 PREVIEWS = [
@@ -34,12 +37,17 @@ PREVIEWS = [
     ("groq", "Live preview (Groq cloud, uses quota)"),
     ("0", "Off (just waveform)"),
 ]
+PREVIEW_LANGS = [
+    ("hi", "Hindi / Hinglish (fast)"),
+    ("en", "English (fast)"),
+    ("auto", "Auto detect (slower)"),
+]
 ENGINES = [
     ("groq", "Cloud chain (Groq → Cloudflare → Gemini → local)"),
     ("local", "Offline only (local Whisper, zero cloud)"),
 ]
 GROQ_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"]
-SERVICES = ["mitthu-key", "mitthu-pill", "mitthu-whisper", "mitthu-tray", "mitthu-rode", "ydotool"]
+SERVICES = ["mitthu-key", "mitthu-pill", "mitthu-focusd", "mitthu-whisper", "mitthu-tray", "mitthu-rode", "ydotool"]
 
 
 def write_private(path, text):
@@ -129,6 +137,7 @@ class Win(Gtk.ApplicationWindow):
 
         self.lang = combo(LANGS, s["DICTATE_LANG"]); row("Language", self.lang)
         self.prev = combo(PREVIEWS, s["DICTATE_LIVE_PREVIEW"]); row("Live preview", self.prev)
+        self.prevlang = combo(PREVIEW_LANGS, s.get("DICTATE_PREVIEW_LANG", "hi")); row("Live preview language", self.prevlang)
         self.eng = combo(ENGINES, s["DICTATE_ENGINE"]); row("Speech engine", self.eng)
         self.gm = combo([(m, m) for m in GROQ_MODELS], s["DICTATE_GROQ_MODEL"]); row("Groq speech model", self.gm)
         self.gemini = Gtk.Entry(text=s["DICTATE_GEMINI_MODEL"])
@@ -220,10 +229,15 @@ class Win(Gtk.ApplicationWindow):
         refb.connect("clicked", lambda *_: self.refresh_status())
         slb = Gtk.Button(label="Open log")
         slb.connect("clicked", lambda *_: subprocess.Popen(["xdg-open", LOG_PATH]))
+        clb = Gtk.Button(label="Clear logs & recent text")
+        clb.connect("clicked", self.on_clear_logs)
         sb.pack_start(rb, False, False, 0)
         sb.pack_start(refb, False, False, 0)
         sb.pack_start(slb, False, False, 0)
+        sb.pack_start(clb, False, False, 0)
         st.pack_start(sb, False, False, 0)
+        self.clearlabel = Gtk.Label(label="", xalign=0)
+        st.pack_start(self.clearlabel, False, False, 0)
         ph = Gtk.Label(label="", xalign=0)
         ph.set_line_wrap(True)
         ph.set_text(
@@ -295,6 +309,7 @@ class Win(Gtk.ApplicationWindow):
         d.update({
             "DICTATE_LANG": self.lang.get_active_id(),
             "DICTATE_LIVE_PREVIEW": self.prev.get_active_id(),
+            "DICTATE_PREVIEW_LANG": self.prevlang.get_active_id(),
             "DICTATE_ENGINE": self.eng.get_active_id(),
             "DICTATE_GROQ_MODEL": self.gm.get_active_id(),
             "DICTATE_GEMINI_MODEL": gemini,
@@ -337,6 +352,24 @@ class Win(Gtk.ApplicationWindow):
         restart_services()
         self.status.set_text("Restarting mitthu services…")
         GLib.timeout_add(700, lambda: (self.refresh_status(), False)[1])
+        self.refresh_status()
+
+    def on_clear_logs(self, *_):
+        paths = [
+            LOG_PATH, LOG_PATH + ".1", FOCUS_LOG_PATH,
+            os.path.join(RUNTIME_DIR, "last_text"),
+            os.path.join(RUNTIME_DIR, "last_session.json"),
+            LEGACY_LOG_PATH,
+        ]
+        for path in paths:
+            try:
+                if os.path.isfile(path):
+                    with open(path, "w", encoding="utf-8"):
+                        pass
+            except OSError:
+                pass
+        if self.clearlabel is not None:
+            self.clearlabel.set_text(" ✔ Logs and recent text cleared.")
         self.refresh_status()
 
 

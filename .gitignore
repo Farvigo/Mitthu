@@ -13,3 +13,8 @@ settings.json
 words.txt
 replacements.txt
 learned*.json
+
+# Android build outputs
+platforms/android/.gradle/
+platforms/android/**/build/
+platforms/android/local.properties

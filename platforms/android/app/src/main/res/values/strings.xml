@@ -1,0 +1,3 @@
+<resources>
+    <string name="bubble_description">Shows the Mitthu mic beside focused text fields and pastes your dictation there. Mitthu checks field focus and password status without saving field contents.</string>
+</resources>

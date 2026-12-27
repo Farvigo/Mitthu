@@ -16,6 +16,7 @@ BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "DICTATE_LANG": "auto",
     "DICTATE_LIVE_PREVIEW": "local",
+    "DICTATE_PREVIEW_LANG": "hi",
     "DICTATE_POLISH": "1",
     "DICTATE_PAUSE_MEDIA": "1",
     "DICTATE_ENGINE": "groq",
@@ -112,7 +113,7 @@ def set_service_enabled(name, on):
 
 def restart_services():
     units = ["mitthu-whisper", "mitthu-pill", "mitthu-key"]
-    for name in ("mitthu-tray", "mitthu-rode"):
+    for name in ("mitthu-focusd", "mitthu-tray", "mitthu-rode"):
         if svc_active(name):
             units.append(name)
     subprocess.Popen(

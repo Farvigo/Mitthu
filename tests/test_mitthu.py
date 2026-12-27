@@ -37,9 +37,54 @@ class MitthuTests(unittest.TestCase):
 
     def test_source_compiles(self):
         for path in BIN.iterdir():
+            if not path.is_file():
+                continue
             if path.suffix == ".py" or path.read_bytes().startswith(b"#!/usr/bin/env python"):
                 with self.subTest(path=path.name):
                     compile(path.read_text(), str(path), "exec")
+
+    def test_focus_json_and_clipboard_helpers(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_RUNTIME_DIR": tmp
+        }):
+            runtime = Path(tmp) / "mitthu"
+            runtime.mkdir()
+            (runtime / "focus.json").write_text(json.dumps({"identity": "1:/w", "monitor": [0, 0, 800, 600]}))
+            engine = load_script("dictate-engine")
+            self.assertEqual(engine.tracked_focus(), ("1:/w", [0, 0, 800, 600]))
+            self.assertEqual(engine.tracked_monitor("1:/w"), [0, 0, 800, 600])
+
+    def test_dictate_wrapper_does_not_execute_settings(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conf = root / "config" / "mitthu"
+            runtime = root / "run"
+            fakebin = root / "bin"
+            conf.mkdir(parents=True); runtime.mkdir(); fakebin.mkdir()
+            marker = root / "pwned"
+            (conf / "settings.env").write_text(
+                f"DICTATE_PAUSE_MEDIA=$(touch {marker})\n"
+            )
+            for name, body in {
+                "wpctl": "#!/bin/sh\necho 'Volume: 0.00 [MUTED]'\n",
+                "notify-send": "#!/bin/sh\nexit 0\n",
+            }.items():
+                path = fakebin / name
+                path.write_text(body)
+                path.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "PATH": f"{fakebin}:{env.get('PATH', '/usr/bin:/bin')}",
+            })
+            result = subprocess.run(["bash", str(BIN / "dictate")], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertIn("mic muted, not recording", (runtime / "dictate" / "log").read_text())
 
     def test_icons(self):
         import struct

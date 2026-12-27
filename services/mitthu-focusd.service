@@ -1,0 +1,12 @@
+[Unit]
+Description=Mitthu focused-window tracker
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/lib/mitthu/bin/mitthu-focus.py --track
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
