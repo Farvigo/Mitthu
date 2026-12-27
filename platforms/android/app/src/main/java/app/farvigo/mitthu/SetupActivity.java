@@ -1,6 +1,7 @@
 package app.farvigo.mitthu;
 
 import android.Manifest;
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -9,12 +10,12 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.ModelDownloadListener;
+import android.speech.RecognitionSupport;
+import android.speech.RecognitionSupportCallback;
 import android.speech.RecognizerIntent;
 import android.net.Uri;
 import android.provider.Settings;
-import android.view.Gravity;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -22,13 +23,28 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.speech.SpeechRecognizer;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 public class SetupActivity extends Activity {
     private LinearLayout page;
     private TextView status;
     private Button mic;
     private TextView downloadStatus;
+    private TextView languageStatus;
+    private TextView languageHint;
     private SpeechRecognizer downloader;
+    private SpeechRecognizer probe;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private int checkToken;
+    private ArrayDeque<String> checkQueue;
+    private ArrayList<String> checkParts;
+    private int downloadToken;
+    private ArrayDeque<String> downloadQueue;
+    private ArrayList<String> downloadNotes;
+    private String downloadingTag;
     private int dp(float n) { return BubbleStyle.dp(this, n); }
 
     private TextView text(String value, int size, int color) {
@@ -81,73 +97,199 @@ public class SetupActivity extends Activity {
             Uri.parse("package:" + getPackageName()))));
         page.addView(text("Language", 20, BubbleStyle.MINT));
         RadioGroup group = new RadioGroup(this);
-        String[] tags = {"hi-IN", "en-IN"};
-        String[] labels = {"Hindi / Hinglish", "English (India)"};
-        String selected = getSharedPreferences("settings", MODE_PRIVATE).getString("language", "hi-IN");
-        for (int i = 0; i < tags.length; i++) {
+        final String selected = SpeechMode.resolve(getSharedPreferences("settings", MODE_PRIVATE));
+        for (int i = 0; i < SpeechMode.MODES.length; i++) {
             RadioButton r = new RadioButton(this);
-            r.setId(100 + i); r.setText(labels[i]); r.setTextColor(BubbleStyle.WHITE);
-            group.addView(r); r.setChecked(tags[i].equals(selected));
+            r.setId(100 + i); r.setText(SpeechMode.LABELS[i]); r.setTextColor(BubbleStyle.WHITE);
+            group.addView(r); r.setChecked(SpeechMode.MODES[i].equals(selected));
         }
         group.setOnCheckedChangeListener((g, id) -> {
-            if (id == 100 || id == 101)
-                getSharedPreferences("settings", MODE_PRIVATE).edit().putString("language", tags[id-100]).apply();
+            int index = id - 100;
+            if (index >= 0 && index < SpeechMode.MODES.length) {
+                getSharedPreferences("settings", MODE_PRIVATE).edit()
+                    .putString(SpeechMode.KEY, SpeechMode.MODES[index]).apply();
+                updateLanguageHint();
+                refreshLanguageStatus();
+            }
         });
         page.addView(group);
+        languageHint = text("", 14, BubbleStyle.PAPER);
+        page.addView(languageHint);
+        updateLanguageHint();
         if (Build.VERSION.SDK_INT >= 33) {
-            button("Download selected speech language", this::downloadLanguage);
+            languageStatus = text("", 14, BubbleStyle.MINT);
+            page.addView(languageStatus);
+            button("Download speech languages for this mode", this::downloadLanguage);
             downloadStatus = text("Android may ask for download approval.", 14, BubbleStyle.PAPER);
             page.addView(downloadStatus);
         } else {
-            page.addView(text("Download the selected offline speech language in Android's speech settings.", 14, BubbleStyle.PAPER));
+            page.addView(text("Download the needed offline speech languages in Android's speech settings. Auto and Hinglish need both Hindi and English (India).", 14, BubbleStyle.PAPER));
         }
-        CheckBox roman = new CheckBox(this);
-        roman.setText("Roman Hindi (experimental)"); roman.setTextColor(BubbleStyle.WHITE);
-        roman.setChecked(getSharedPreferences("settings", MODE_PRIVATE).getBoolean("roman", false));
-        roman.setOnCheckedChangeListener((v, checked) ->
-            getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("roman", checked).apply());
-        page.addView(roman);
         page.addView(text("Speech stays on the device with Android's on-device recognizer. Password fields are excluded. Pasting uses the clipboard.", 14, BubbleStyle.PAPER));
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
             page.addView(text("On-device speech recognition is unavailable on this phone.", 14, BubbleStyle.MINT));
         setContentView(scroll);
     }
+
+    private String currentMode() {
+        return SpeechMode.resolve(getSharedPreferences("settings", MODE_PRIVATE));
+    }
+
+    private void updateLanguageHint() {
+        if (languageHint != null) languageHint.setText(SpeechMode.hint(currentMode()));
+    }
+
+    private boolean containsTag(List<String> tags, String wanted) {
+        if (tags == null) return false;
+        String target = wanted.replace('_', '-').toLowerCase(Locale.ROOT);
+        for (String tag : tags) {
+            if (tag != null && tag.replace('_', '-').toLowerCase(Locale.ROOT).equals(target)) return true;
+        }
+        return false;
+    }
+
+    @TargetApi(33)
+    private String packStatus(RecognitionSupport support, String tag) {
+        if (containsTag(support.getInstalledOnDeviceLanguages(), tag)) return "ready";
+        if (containsTag(support.getPendingOnDeviceLanguages(), tag)) return "downloading";
+        if (containsTag(support.getSupportedOnDeviceLanguages(), tag)) return "download needed";
+        return "not supported";
+    }
+
+    private void refreshLanguageStatus() {
+        if (languageStatus == null) return;
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            languageStatus.setText("On-device speech recognition is unavailable on this phone.");
+            return;
+        }
+        checkToken++;
+        final int token = checkToken;
+        checkQueue = new ArrayDeque<>(SpeechMode.languages(currentMode()));
+        checkParts = new ArrayList<>();
+        languageStatus.setText("Checking speech language packs…");
+        if (probe == null) probe = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+        checkNextLanguage(token);
+    }
+
+    @TargetApi(33)
+    private void checkNextLanguage(int token) {
+        if (token != checkToken) return;
+        if (checkQueue == null || checkQueue.isEmpty()) {
+            languageStatus.setText("Speech packs: " + String.join(" · ", checkParts));
+            return;
+        }
+        final String tag = checkQueue.removeFirst();
+        final String label = SpeechMode.languageLabel(tag);
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag);
+        try {
+            probe.checkRecognitionSupport(intent, getMainExecutor(), new RecognitionSupportCallback() {
+                @Override public void onError(int error) {
+                    if (token != checkToken) return;
+                    checkParts.add(label + ": status unavailable");
+                    checkNextLanguage(token);
+                }
+                @Override public void onSupportResult(RecognitionSupport support) {
+                    if (token != checkToken) return;
+                    checkParts.add(label + ": " + packStatus(support, tag));
+                    checkNextLanguage(token);
+                }
+            });
+        } catch (RuntimeException ex) {
+            languageStatus.setText("Speech pack status unavailable. Use the download button.");
+        }
+    }
+
     private void downloadLanguage() {
         if (Build.VERSION.SDK_INT < 33) return;
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
             downloadStatus.setText("On-device recognition is unavailable.");
             return;
         }
+        List<String> tags = SpeechMode.languages(currentMode());
+        if (downloader != null) { downloader.destroy(); downloader = null; }
+        if (Build.VERSION.SDK_INT < 34) {
+            try {
+                downloader = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+                for (String tag : tags) {
+                    Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag);
+                    downloader.triggerModelDownload(intent);
+                }
+                downloadStatus.setText("Download requested. Try dictation after Android finishes.");
+            } catch (RuntimeException ex) {
+                downloadStatus.setText("This phone cannot request the download. Check Android speech settings.");
+            }
+            return;
+        }
+        downloadToken++;
+        final int token = downloadToken;
+        downloadQueue = new ArrayDeque<>(tags);
+        downloadNotes = new ArrayList<>();
+        downloadStatus.setText("Requesting language downloads…");
+        startNextDownload(token);
+    }
+
+    private void startNextDownload(int token) {
+        if (token != downloadToken) return;
+        if (downloadQueue == null || downloadQueue.isEmpty()) {
+            downloadingTag = null;
+            if (downloader != null) { downloader.destroy(); downloader = null; }
+            downloadStatus.setText(String.join(" ", downloadNotes) + " Check status above.");
+            refreshLanguageStatus();
+            return;
+        }
+        final String tag = downloadQueue.removeFirst();
+        downloadingTag = tag;
+        final String label = SpeechMode.languageLabel(tag);
         if (downloader != null) { downloader.destroy(); downloader = null; }
         try {
             downloader = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,
-                getSharedPreferences("settings", MODE_PRIVATE).getString("language", "hi-IN"));
-            downloadStatus.setText("Requesting language download…");
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag);
+            downloadStatus.setText("Requesting " + label + "…");
             if (Build.VERSION.SDK_INT >= 34) {
                 downloader.triggerModelDownload(intent, getMainExecutor(), new ModelDownloadListener() {
-                    public void onProgress(int percent) { downloadStatus.setText("Downloading: " + percent + "%"); }
-                    public void onSuccess() { downloadStatus.setText("Language ready. Try dictation again."); }
-                    public void onScheduled() { downloadStatus.setText("Download scheduled. Try again after it finishes."); }
-                    public void onError(int error) { downloadStatus.setText("Download failed (code " + error + "). Check network or choose another language."); }
+                    public void onProgress(int percent) {
+                        if (token == downloadToken && tag.equals(downloadingTag))
+                            downloadStatus.setText("Downloading " + label + ": " + percent + "%");
+                    }
+                    public void onSuccess() { finishDownload(token, tag, label + " ready."); }
+                    public void onScheduled() { finishDownload(token, tag, label + " download scheduled."); }
+                    public void onError(int error) {
+                        finishDownload(token, tag, label + " download failed (code " + error + ").");
+                    }
                 });
-            } else {
-                downloader.triggerModelDownload(intent);
-                downloadStatus.setText("Download requested. Try dictation after it finishes.");
             }
         } catch (RuntimeException ex) {
             downloadStatus.setText("This phone cannot request the download. Check Android speech settings.");
         }
     }
-    @Override protected void onDestroy() {
+
+    private void finishDownload(int token, String tag, String note) {
+        if (token != downloadToken || !tag.equals(downloadingTag)) return;
+        downloadingTag = null;
+        if (downloadNotes != null) downloadNotes.add(note);
         if (downloader != null) { downloader.destroy(); downloader = null; }
+        handler.postDelayed(() -> startNextDownload(token), 300);
+    }
+
+    @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        checkToken++;
+        downloadToken++;
+        if (downloader != null) { downloader.destroy(); downloader = null; }
+        if (probe != null) { probe.destroy(); probe = null; }
         super.onDestroy();
     }
     @Override protected void onResume() {
         super.onResume();
         refreshStatus();
+        refreshLanguageStatus();
     }
     private void refreshStatus() {
         if (status == null) return;

@@ -1,15 +1,15 @@
 # Mitthu Voice Bubble for Android
 
-Android 12+ accessibility bubble (v0.9.1 debug build, target SDK 36). Tap the parrot beside a focused text field, speak, then tap ✓. Tap × to cancel. Drag the bubble vertically to reposition it; the position is remembered. No keyboard switching is required.
+Android 12+ accessibility bubble (v0.9.2 debug build, target SDK 36). Tap the parrot beside a focused text field, speak, then tap ✓. Tap × to cancel. Drag the bubble vertically to reposition it; the position is remembered. No keyboard switching is required.
 
 ## Setup
 
 1. Open Mitthu and allow microphone access.
 2. Tap **Enable voice bubble**, then enable **Mitthu Voice Bubble** in Android Accessibility settings. Sideloaded apps may require Android's restricted-settings approval first (App info → ⋮ → Allow restricted settings).
-3. Open a text field in another app and tap the parrot. Choose Hindi/Hinglish or English in Mitthu settings. Roman Hindi is optional and experimental.
-4. On Android 13+, use **Download selected speech language** in Mitthu to request the offline recognition pack for the selected language.
+3. Open a text field in another app and tap the parrot. In Mitthu settings choose **Auto** (default; English + Hindi + mixed Hinglish, each language in its own script), **English**, **Hindi** (Devanagari), or **Hinglish** (Hindi + English switching written in Roman script).
+4. On Android 13+, use **Download speech languages for this mode** in Mitthu to request every needed offline recognition pack (Auto and Hinglish need both Hindi and English India).
 
-Accessibility access lets Mitthu inspect focused fields and request paste. The service checks field focus and password flags without reading or saving field text. Dictation uses Android's on-device recognizer when available. Recognition availability depends on the phone and installed language packs. Inserting uses the system clipboard, replacing its current contents. Some apps do not expose editable fields or support paste. If the focused field changes, Mitthu discards the result.
+Accessibility access lets Mitthu inspect focused fields and request paste. The service checks field focus and password flags without reading or saving field text. Dictation uses Android's on-device recognizer when available. Recognition availability depends on the phone and installed language packs. On Android 14+, Auto and Hinglish use the recognizer's automatic language detection and switching between Hindi and English; older Android versions fall back to one language. Inserting uses the system clipboard, replacing its current contents. Some apps do not expose editable fields or support paste. If the focused field changes, Mitthu discards the result.
 
 The previous keyboard/IME experiment was removed; the supported input path is the accessibility bubble. The app declares only the microphone permission and has no INTERNET permission.
 

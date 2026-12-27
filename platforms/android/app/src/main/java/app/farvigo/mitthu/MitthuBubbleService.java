@@ -11,6 +11,7 @@ import android.content.res.Configuration;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -31,6 +32,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
+import java.util.Locale;
 
 public class MitthuBubbleService extends AccessibilityService {
     static volatile boolean connected;
@@ -46,6 +48,7 @@ public class MitthuBubbleService extends AccessibilityService {
     private VoiceWave wave;
     private TextView liveLabel;
     private AccessibilityNodeInfo target;
+    private String activeMode = SpeechMode.AUTO;
     private int token;
     private boolean recording, processing;
     private int edgeY;
@@ -300,6 +303,8 @@ public class MitthuBubbleService extends AccessibilityService {
             message("On-device speech recognition unavailable"); return;
         }
         target = AccessibilityNodeInfo.obtain(n);
+        String mode = SpeechMode.resolve(getSharedPreferences("settings", MODE_PRIVATE));
+        activeMode = mode;
         int session = ++token;
         try {
             speech = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
@@ -353,10 +358,7 @@ public class MitthuBubbleService extends AccessibilityService {
                 }
             });
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,
-                getSharedPreferences("settings", MODE_PRIVATE).getString("language", "hi-IN"));
+            SpeechMode.configureIntent(intent, mode, Build.VERSION.SDK_INT, Locale.getDefault().getLanguage());
             recording = true;
             render();
             speech.startListening(intent);
@@ -367,7 +369,7 @@ public class MitthuBubbleService extends AccessibilityService {
 
     private String formatResult(String text) {
         text = DictationText.polish(text);
-        if (getSharedPreferences("settings", MODE_PRIVATE).getBoolean("roman", false)) {
+        if (SpeechMode.usesRomanOutput(activeMode)) {
             try {
                 return android.icu.text.Transliterator.getInstance("Devanagari-Latin; Latin-ASCII").transliterate(text);
             } catch (RuntimeException ignored) {
@@ -403,9 +405,9 @@ public class MitthuBubbleService extends AccessibilityService {
     private String recognitionError(int error) {
         switch (error) {
             case SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE:
-                return "Speech language is not downloaded. Open Mitthu settings to get it.";
+                return "Speech languages are not downloaded. Open Mitthu settings to get Hindi and English.";
             case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED:
-                return "Selected language is unsupported. Choose another language in Mitthu settings.";
+                return "A selected language is unsupported. Choose another language mode in Mitthu settings.";
             case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
             case SpeechRecognizer.ERROR_NO_MATCH:
                 return "No speech detected. Tap retry and speak after the mic starts.";
