@@ -3,14 +3,15 @@ plugins {
 }
 android {
     namespace 'app.farvigo.mitthu'
-    compileSdk 35
+    compileSdk 36
     defaultConfig {
         applicationId 'app.farvigo.mitthu'
         minSdk 31
-        targetSdk 35
-        versionCode 9
-        versionName '0.9.0'
+        targetSdk 36
+        versionCode 10
+        versionName '0.9.1'
     }
+    buildToolsVersion '36.0.0'
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
