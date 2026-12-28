@@ -1,6 +1,6 @@
 # Mitthu Voice Bubble for Android
 
-Android 12+ accessibility bubble (v0.10.0 debug build, target SDK 36). Tap the parrot beside a focused text field, speak, then tap ✓. Tap × to cancel. Drag the bubble vertically to reposition it; the position is remembered. No keyboard switching is required.
+Android 12+ accessibility bubble (v0.10.0, target SDK 36). Tap the parrot beside a focused text field, speak, then tap ✓. Tap × to cancel. Drag the bubble vertically to reposition it; the position is remembered. No keyboard switching is required.
 
 ## Setup
 
@@ -30,4 +30,4 @@ cd platforms/android
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-The APK is under `app/build/outputs/apk/debug/app-debug.apk`. Debug builds use the local Android debug keystore; release signing remains pending.
+The APK is under `app/build/outputs/apk/debug/app-debug.apk`. Debug builds use the local Android debug keystore. Signed release APKs are built with `assembleRelease` when signing credentials are configured, and published on [Releases](https://github.com/Farvigo/Mitthu/releases).

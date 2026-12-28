@@ -2,7 +2,11 @@
 
 ![Mitthu icon](assets/icons/256x256.png)
 
-Mitthu is a Linux desktop dictation toolkit. Tap Right Ctrl to start or stop recording. It shows a floating preview, transcribes the recording, optionally polishes the text, and pastes into the window that was focused when dictation started. A RODE Wireless GO II trigger is optional. The `mitthu-focusd` service tracks the focused window through AT-SPI, because some apps keep a stale active flag.
+Open-source, local-first voice dictation for **Linux** and **Android** with first-class **English, Hindi (Devanagari), and Hinglish (Romanized)** support.
+
+- **Linux desktop:** Tap Right Ctrl to start or stop recording. Shows a floating preview, transcribes locally with `whisper.cpp` (or optional BYOK cloud providers), and pastes back into the focused window (`mitthu-focusd` tracks focus via AT-SPI). Optional RODE Wireless GO II trigger.
+- **Android (beta):** Floating Accessibility voice bubble for Android 12+ with zero `INTERNET` permission. Download the signed APK from [Releases](https://github.com/Farvigo/Mitthu/releases) and see [platforms/android/README.md](platforms/android/README.md) for setup.
+- **Windows:** Early prototype in [platforms/windows/](platforms/windows/README.md) (in progress separately).
 
 ## Requirements
 
@@ -12,7 +16,7 @@ Mitthu is a Linux desktop dictation toolkit. Tap Right Ctrl to start or stop rec
 - Optional desktop tools include notify-send, wl-clipboard, Zenity and xdg-open.
 - For local STT, build whisper.cpp separately and provide its model and binaries. Models are excluded here.
 
-The scripts target Linux. No distro has been tested end to end in this project. Package names and permissions vary by distribution. GTK tray support requires a StatusNotifierItem host. Wayland compositors may restrict overlay positioning and text injection.
+The scripts target Linux. Tested on a PipeWire + Wayland setup, not yet across every distro. Package names and permissions vary by distribution. GTK tray support requires a StatusNotifierItem host. Wayland compositors may restrict overlay positioning and text injection.
 
 ## Install
 
