@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import time
 
@@ -217,6 +218,29 @@ class LearnerState:
             self._schedule_flush()
 
 
+def signal_session(request_local=False):
+    """Pin the process before checking identity so a stale PID cannot signal another app."""
+    try:
+        with open(os.path.join(RUNTIME_DIR, "session.json"), encoding="utf-8") as f:
+            state = json.load(f)
+        if request_local and state.get("phase") != "transcribing":
+            return False
+        if state.get("phase") not in ("starting", "recording", "transcribing", "review", "typing"):
+            return
+        pid = int(state["pid"])
+        fd = os.pidfd_open(pid)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+            if os.fsencode(CMD + "-engine") in args[:3]:
+                signal.pidfd_send_signal(fd, signal.SIGURG if request_local else signal.SIGUSR2)
+                return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
+        return
+
+
 async def watch(path, dev, state, learner, watched):
     try:
         async for ev in dev.async_read_loop():
@@ -228,9 +252,12 @@ async def watch(path, dev, state, learner, watched):
                     state.update(down=time.monotonic(), clean=True)
                 elif ev.value == 0 and state.get("clean") and time.monotonic() - state["down"] < 0.5:
                     state["clean"] = False
-                    subprocess.Popen([CMD])
+                    if not signal_session(request_local=True):
+                        subprocess.Popen([CMD])
             elif ev.value == 1:
                 state["clean"] = False
+                if ev.code == e.KEY_ESC:
+                    signal_session()
             # Lightweight post-mitthu correction observer
             learner.handle_key(ev.code, ev.value)
     except OSError:

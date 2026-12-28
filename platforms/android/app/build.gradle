@@ -1,6 +1,18 @@
 plugins {
     id 'com.android.application'
 }
+
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def releaseStorePath = System.getenv('MITTHU_KEYSTORE_PATH') ?: keystoreProps.getProperty('storeFile')
+def releaseStorePass = System.getenv('MITTHU_KEYSTORE_PASS') ?: keystoreProps.getProperty('storePassword')
+def releaseKeyAlias = System.getenv('MITTHU_KEY_ALIAS') ?: keystoreProps.getProperty('keyAlias')
+def releaseKeyPass = System.getenv('MITTHU_KEY_PASS') ?: keystoreProps.getProperty('keyPassword')
+def hasReleaseSigning = releaseStorePath && releaseStorePass && releaseKeyAlias && releaseKeyPass && file(releaseStorePath).exists()
+
 android {
     namespace 'app.farvigo.mitthu'
     compileSdk 36
@@ -8,10 +20,29 @@ android {
         applicationId 'app.farvigo.mitthu'
         minSdk 31
         targetSdk 36
-        versionCode 11
-        versionName '0.9.2'
+        versionCode 14
+        versionName '0.10.0'
     }
     buildToolsVersion '36.0.0'
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseStorePath)
+                storePassword releaseStorePass
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPass
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

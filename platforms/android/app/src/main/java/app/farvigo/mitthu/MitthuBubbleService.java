@@ -36,11 +36,33 @@ import java.util.Locale;
 
 public class MitthuBubbleService extends AccessibilityService {
     static volatile boolean connected;
+    // The service lifecycle and the resumed setup screen run on the main thread.
+    static Runnable connectionListener;
+
+    private static void setConnected(boolean value) {
+        connected = value;
+        if (connectionListener != null) connectionListener.run();
+    }
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager wm;
     private LinearLayout bubble;
     private LinearLayout panel;
+    private static java.lang.ref.WeakReference<MitthuBubbleService> instance =
+        new java.lang.ref.WeakReference<>(null);
     private String pendingText;
+    private boolean sample, autoRoman, saveCounts, saveText;
+    private String recovery;
+    private long expiresAt;
+    private TextView expiry;
+    private final Runnable countdown = new Runnable() {
+        @Override public void run() {
+            if (pendingText == null) return;
+            long remaining = expiresAt - android.os.SystemClock.elapsedRealtime();
+            if (remaining <= 0) { cancel(); refreshBubble(); return; }
+            if (expiry != null) expiry.setText("Draft clears in " + ((remaining + 999) / 1000) + " s");
+            handler.postDelayed(this, Math.min(1000, remaining));
+        }
+    };
     private String failureMessage;
     private boolean languageMissing;
     private WindowManager.LayoutParams params;
@@ -55,7 +77,8 @@ public class MitthuBubbleService extends AccessibilityService {
     private final Runnable refresh = this::refreshBubble;
 
     @Override protected void onServiceConnected() {
-        connected = true;
+        instance = new java.lang.ref.WeakReference<>(this);
+        setConnected(true);
         wm = (WindowManager)getSystemService(WINDOW_SERVICE);
         edgeY = getSharedPreferences("settings", MODE_PRIVATE).getInt("bubble_edge_y", BubbleStyle.dp(this, 180));
         edgeY = clampEdgeY(edgeY);
@@ -195,7 +218,7 @@ public class MitthuBubbleService extends AccessibilityService {
         TextView title = new TextView(this);
         title.setTextColor(BubbleStyle.MINT);
         title.setTextSize(15);
-        title.setText(failureMessage != null ? "  Try again" : pendingText != null ? "  Ready to insert" : processing ? "  Thinking…" : "  Listening…");
+        title.setText(recovery != null ? "  Draft saved briefly" : failureMessage != null ? "  Try again" : pendingText != null ? "  Ready to insert" : processing ? "  Thinking…" : "  Listening…");
         header.addView(title);
         panel.addView(header);
 
@@ -207,12 +230,40 @@ public class MitthuBubbleService extends AccessibilityService {
         liveLabel.setPadding(0, BubbleStyle.dp(this, 8), 0, BubbleStyle.dp(this, 8));
         liveLabel.setText(failureMessage != null ? failureMessage : pendingText != null ? pendingText : processing ? "Preparing your text…" : "Speak naturally…");
         panel.addView(liveLabel, -1, -2);
+        if (pendingText != null) {
+            if (recovery != null) {
+                TextView note = new TextView(this);
+                note.setTextColor(BubbleStyle.PAPER);
+                note.setText(recovery);
+                panel.addView(note);
+            }
+            expiry = new TextView(this);
+            expiry.setTextColor(BubbleStyle.MINT);
+            expiry.setPadding(0, 0, 0, pad);
+            panel.addView(expiry);
+            handler.removeCallbacks(countdown);
+            handler.post(countdown);
+        }
 
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER);
         Button cancel = roundAction("×", "Cancel dictation", BubbleStyle.PAPER, BubbleStyle.INK);
         cancel.setOnClickListener(v -> { cancel(); refreshBubble(); });
         controls.addView(cancel, BubbleStyle.dp(this, 48), BubbleStyle.dp(this, 48));
+        if (pendingText != null) {
+            cancel.setContentDescription("Discard draft");
+            Button copy = roundAction("Copy", "Copy draft", BubbleStyle.PAPER, BubbleStyle.INK);
+            copy.setTextSize(15);
+            copy.setOnClickListener(v -> {
+                if (!freshDraft()) return;
+                if (copyDraft(pendingText)) {
+                    cancel(); refreshBubble(); message("Copied");
+                } else { recovery = "Copy failed. Return to the original field and retry."; render(); }
+            });
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(BubbleStyle.dp(this, 78), BubbleStyle.dp(this, 48));
+            cp.leftMargin = BubbleStyle.dp(this, 12);
+            controls.addView(copy, cp);
+        }
         if (failureMessage != null && languageMissing) {
             Button setup = new Button(this);
             setup.setText("Get language");
@@ -233,15 +284,15 @@ public class MitthuBubbleService extends AccessibilityService {
         } else if (recording || pendingText != null) {
             Button done = roundAction("✓", pendingText != null ? "Insert dictation" : "Finish dictation",
                 BubbleStyle.MINT, BubbleStyle.INK);
+            if (recovery != null) {
+                done.setText("Retry"); done.setTextSize(15);
+                done.setContentDescription("Retry in original field");
+            }
             done.setOnClickListener(v -> {
-                if (pendingText != null) {
-                    String text = pendingText;
-                    insert(text);
-                    cancel();
-                    refreshBubble();
-                } else finish();
+                if (pendingText != null) insertDraft();
+                else finish();
             });
-            LinearLayout.LayoutParams dp = new LinearLayout.LayoutParams(BubbleStyle.dp(this, 48), BubbleStyle.dp(this, 48));
+            LinearLayout.LayoutParams dp = new LinearLayout.LayoutParams(BubbleStyle.dp(this, recovery == null ? 48 : 80), BubbleStyle.dp(this, 48));
             dp.leftMargin = BubbleStyle.dp(this, 16);
             controls.addView(done, dp);
         }
@@ -253,7 +304,9 @@ public class MitthuBubbleService extends AccessibilityService {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT);
-        centered.gravity = Gravity.CENTER;
+        centered.gravity = sample ? Gravity.BOTTOM : Gravity.CENTER;
+        if (sample) centered.y = BubbleStyle.dp(this, 42);
+        else centered.flags |= WindowManager.LayoutParams.FLAG_SECURE;
         try { wm.addView(panel, centered); }
         catch (RuntimeException ex) { panel = null; message("Preview could not be displayed"); }
     }
@@ -289,6 +342,7 @@ public class MitthuBubbleService extends AccessibilityService {
         }
         panel = null;
         liveLabel = null;
+        expiry = null;
         wave = null;
     }
 
@@ -305,6 +359,10 @@ public class MitthuBubbleService extends AccessibilityService {
         target = AccessibilityNodeInfo.obtain(n);
         String mode = SpeechMode.resolve(getSharedPreferences("settings", MODE_PRIVATE));
         activeMode = mode;
+        SharedPreferences preferences = getSharedPreferences("settings", MODE_PRIVATE);
+        autoRoman = preferences.getBoolean(SpeechMode.AUTO_ROMAN, false);
+        saveCounts = preferences.getBoolean(LocalHistory.COUNTS, false);
+        saveText = preferences.getBoolean(LocalHistory.TEXT, false);
         int session = ++token;
         try {
             speech = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
@@ -348,6 +406,7 @@ public class MitthuBubbleService extends AccessibilityService {
                         fail("No speech detected. Tap retry and speak after the mic starts."); return;
                     }
                     pendingText = formatResult(matches.get(0));
+                    expiresAt = android.os.SystemClock.elapsedRealtime() + 90000;
                     if (pendingText.isEmpty()) {
                         fail("No speech detected. Tap retry and speak after the mic starts."); return;
                     }
@@ -367,38 +426,90 @@ public class MitthuBubbleService extends AccessibilityService {
         }
     }
 
-    private String formatResult(String text) {
-        text = DictationText.polish(text);
-        if (SpeechMode.usesRomanOutput(activeMode)) {
-            try {
-                return android.icu.text.Transliterator.getInstance("Devanagari-Latin; Latin-ASCII").transliterate(text);
-            } catch (RuntimeException ignored) {
-                return text;
-            }
+    static void practice(SetupActivity activity) {
+        MitthuBubbleService service = instance.get();
+        if (service == null) {
+            Toast.makeText(activity, "Enable the voice bubble first.", Toast.LENGTH_SHORT).show();
+            return;
         }
-        return text;
+        if (service.recording || service.processing || service.pendingText != null) {
+            service.message("Finish the current dictation first."); return;
+        }
+        AccessibilityNodeInfo node = service.field();
+        if (node == null || !activity.getPackageName().contentEquals(
+                String.valueOf(node.getPackageName()))) {
+            service.message("Tap a sample field first."); return;
+        }
+        service.cancel();
+        service.sample = true;
+        service.target = node;
+        SharedPreferences prefs = activity.getSharedPreferences("settings", MODE_PRIVATE);
+        service.pendingText = SpeechMode.format("कल meeting ५ बजे है।", SpeechMode.resolve(prefs),
+            prefs.getBoolean(SpeechMode.AUTO_ROMAN, false));
+        service.expiresAt = android.os.SystemClock.elapsedRealtime() + 90000;
+        service.refreshBubble();
+        service.render();
     }
 
-    private void insert(String text) {
-        if (text == null || text.isEmpty()) return;
+    static void endPractice() {
+        MitthuBubbleService service = instance.get();
+        if (service != null && service.sample) { service.cancel(); service.refreshBubble(); }
+    }
+
+    private String formatResult(String text) {
+        return SpeechMode.format(text, activeMode, autoRoman);
+    }
+
+    private boolean freshDraft() {
+        if (pendingText == null) return false;
+        if (android.os.SystemClock.elapsedRealtime() < expiresAt) return true;
+        cancel(); refreshBubble(); message("Draft expired");
+        return false;
+    }
+
+    private boolean originalFocused() {
         AccessibilityNodeInfo now = field();
-        if (target == null || now == null || !target.equals(now) || !target.refresh()) {
-            message("Field changed. Dictation discarded."); return;
-        }
-        // Never read the field or clipboard. Paste only into the same focused field.
+        return target != null && now != null && target.equals(now) && target.refresh()
+            && target.isFocused() && safeField(target);
+    }
+
+    private boolean copyDraft(String text) {
         try {
             ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-            android.content.ClipData clip = ClipData.newPlainText("Mitthu dictation", text);
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                android.os.PersistableBundle extras = new android.os.PersistableBundle();
-                extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-                clip.getDescription().setExtras(extras);
-            }
+            ClipData clip = ClipData.newPlainText("Mitthu dictation", text);
+            android.os.PersistableBundle extras = new android.os.PersistableBundle();
+            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(extras);
             clipboard.setPrimaryClip(clip);
-            if (!now.performAction(AccessibilityNodeInfo.ACTION_PASTE))
-                message("Paste unavailable. Text is on clipboard.");
+            return true;
+        } catch (RuntimeException ex) { return false; }
+    }
+
+    private void insertDraft() {
+        if (!freshDraft()) return;
+        boolean pasted = false;
+        try {
+            if (!originalFocused()) {
+                recovery = "Return to the original field and tap Retry, or copy the draft.";
+            } else if (!copyDraft(pendingText)) {
+                recovery = "Clipboard unavailable. Try again.";
+            } else if (!originalFocused() || !target.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                recovery = "Paste failed. Text copied. Retry in the original field or paste manually.";
+            } else {
+                pasted = true;
+            }
         } catch (RuntimeException ex) {
-            message("Could not paste into this field.");
+            recovery = "Couldn’t insert. Check the original field before retrying.";
+        }
+        if (!pasted) { render(); return; }
+        String inserted = pendingText;
+        boolean record = !sample;
+        cancel(); refreshBubble();
+        if (record) {
+            SharedPreferences prefs = getSharedPreferences("settings", MODE_PRIVATE);
+            new LocalHistory(this).record(inserted,
+                saveCounts && prefs.getBoolean(LocalHistory.COUNTS, false),
+                saveText && prefs.getBoolean(LocalHistory.TEXT, false));
         }
     }
 
@@ -436,6 +547,8 @@ public class MitthuBubbleService extends AccessibilityService {
         }
     }
     private void cancel() {
+        handler.removeCallbacks(countdown);
+        recovery = null; sample = false; expiresAt = 0;
         token++;
         recording = false; processing = false; target = null; pendingText = null; failureMessage = null; languageMissing = false;
         hidePanel();
@@ -450,6 +563,7 @@ public class MitthuBubbleService extends AccessibilityService {
     }
     @Override public void onInterrupt() { cancel(); refreshBubble(); }
     @Override public void onDestroy() {
-        connected = false; handler.removeCallbacksAndMessages(null); cancel(); hide(); super.onDestroy();
+        if (instance.get() == this) instance.clear();
+        setConnected(false); handler.removeCallbacksAndMessages(null); cancel(); hide(); super.onDestroy();
     }
 }

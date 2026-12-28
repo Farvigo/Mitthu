@@ -95,6 +95,7 @@ def _lang_label(value):
         "auto": "Auto (Hindi + English)",
         "en": "English",
         "hi": "Hindi",
+        "hinglish": "Hinglish (Roman)",
     }.get(value, value)
 
 
@@ -196,7 +197,7 @@ def do_action(action):
         cycle_setting("DICTATE_LIVE_PREVIEW", ["local", "groq", "0"])
         emit_layout_updated()
     elif action == "cycle_lang":
-        cycle_setting("DICTATE_LANG", ["auto", "en", "hi"])
+        cycle_setting("DICTATE_LANG", ["auto", "en", "hi", "hinglish"])
         emit_layout_updated()
     elif action == "restart":
         GLib.timeout_add(80, lambda: (restart_services(), False)[1])

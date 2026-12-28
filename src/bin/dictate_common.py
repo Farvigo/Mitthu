@@ -9,12 +9,18 @@ CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".c
 SETTINGS_PATH = os.path.join(CONF_DIR, "settings.env")
 WORDS_PATH = os.path.join(CONF_DIR, "words.txt")
 REPLS_PATH = os.path.join(CONF_DIR, "replacements.txt")
+SNIPPETS_PATH = os.path.join(CONF_DIR, "snippets.txt")
 LEARNED_PATH = os.path.join(CONF_DIR, "learned.json")
 PROVIDERS_PATH = os.path.join(CONF_DIR, "providers.env")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local", "share")), "mitthu")
+HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+STATS_PATH = os.path.join(DATA_DIR, "stats.json")
 BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULTS = {
     "DICTATE_LANG": "auto",
+    "DICTATE_AUTO_ROMAN": "1",
+    "DICTATE_SAVE_STATS": "0",
     "DICTATE_LIVE_PREVIEW": "local",
     "DICTATE_PREVIEW_LANG": "hi",
     "DICTATE_POLISH": "1",
@@ -26,6 +32,10 @@ DEFAULTS = {
     "DICTATE_MAX_SECS": "300",
     "DICTATE_AUTO_LEARN": "0",
     "DICTATE_LOG_TEXT": "0",
+    "DICTATE_STYLE": "default",
+    "DICTATE_COMMAND_MODE": "0",
+    "DICTATE_SAVE_HISTORY": "0",
+    "DICTATE_HISTORY_TEXT": "0",
 }
 
 
@@ -48,9 +58,14 @@ def _read_env(path):
 
 def read_settings():
     d = dict(DEFAULTS)
-    for k, v in _read_env(SETTINGS_PATH).items():
+    raw = _read_env(SETTINGS_PATH)
+    for k, v in raw.items():
         if k.startswith("DICTATE_") and v != "":
             d[k] = v
+    if "DICTATE_SAVE_STATS" not in raw:
+        d["DICTATE_SAVE_STATS"] = d["DICTATE_SAVE_HISTORY"]
+        if not is_on(d["DICTATE_SAVE_HISTORY"], False):
+            d["DICTATE_HISTORY_TEXT"] = "0"
     return d
 
 

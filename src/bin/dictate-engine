@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import queue
 import re
 import select
 import signal
@@ -21,12 +22,19 @@ import urllib.request
 import uuid
 import wave
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mitthu_features as features  # noqa: E402
+
 HOME = os.path.expanduser("~")
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "mitthu")
 WORDS_PATH = os.path.join(CONF_DIR, "words.txt")
 FIXES_PATH = os.path.join(CONF_DIR, "replacements.txt")
+SNIPPETS_PATH = os.path.join(CONF_DIR, "snippets.txt")
 PROVIDERS_ENV_PATH = os.path.join(CONF_DIR, "providers.env")
-DEVA2ROMAN = os.environ.get("MITTHU_DEVA2ROMAN") or os.path.join(HOME, ".local", "bin", "deva2roman")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local", "share")), "mitthu")
+HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+STATS_PATH = os.path.join(DATA_DIR, "stats.json")
+DEVA2ROMAN = os.environ.get("MITTHU_DEVA2ROMAN", "")
 WHISPER_DIR = os.environ.get("MITTHU_WHISPER_DIR", os.path.join(HOME, ".local", "share", "mitthu", "whisper.cpp"))
 WHISPER_BIN = os.path.join(WHISPER_DIR, "build", "bin", "whisper-cli")
 MODEL_SMALL = os.environ.get("MITTHU_WHISPER_MODEL", os.path.join(WHISPER_DIR, "models", "ggml-small-q5_1.bin"))
@@ -82,6 +90,8 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 stop_event = threading.Event()
 cancel_event = threading.Event()
+local_requested = threading.Event()
+SHORT_CLIP_FALLBACK_SECS = 0.8
 
 
 def load_settings_env():
@@ -582,7 +592,20 @@ def local_transcribe(wav_path, prompt, lang="auto", timeout=45.0):
         "--prompt", prompt,
     ]
     with open(LOG_PATH, "a", encoding="utf-8") as lf:
-        raw_out = subprocess.check_output(cmd, stderr=lf, timeout=timeout)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf) as proc:
+            end = time.monotonic() + timeout
+            while True:
+                if cancel_event.is_set() or time.monotonic() >= end:
+                    proc.kill()
+                    proc.communicate()
+                    return ""
+                try:
+                    raw_out, _ = proc.communicate(timeout=0.1)
+                    if proc.returncode:
+                        return ""
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
     out = raw_out.decode("utf-8", errors="replace").replace("\ufffd", "").strip()
     log(f"engine=local model={os.path.basename(model)}")
     return out
@@ -616,27 +639,36 @@ def clean_whisper_text(text):
     return t.strip()
 
 
+def output_mode():
+    mode = features.normalize_language(os.environ.get("DICTATE_LANG", "auto"))
+    if mode == "auto" and os.environ.get("DICTATE_AUTO_ROMAN", "1") == "0":
+        return "hi"  # Keep the original script without changing language detection.
+    return mode
+
+
 def run_deva2roman(text):
-    if not text or not os.path.isfile(DEVA2ROMAN):
+    if not text:
         return text
-    # Fast path: skip subprocess if no Devanagari codepoints
     if not any("\u0900" <= ch <= "\u097f" for ch in text):
         return text
-    try:
-        out = subprocess.check_output([DEVA2ROMAN], input=text, text=True, timeout=3)
-        return out.strip()
-    except Exception:
+    if not features.uses_roman_output(output_mode()):
         return text
+    if os.path.isfile(DEVA2ROMAN) and os.access(DEVA2ROMAN, os.X_OK):
+        try:
+            out = subprocess.check_output([DEVA2ROMAN], input=text, text=True, timeout=3).strip()
+            if out and not any("\u0900" <= ch <= "\u097f" for ch in out):
+                return out
+        except Exception:
+            pass
+    return features.romanize_devanagari(text)
 
 
 def apply_replacements(text, repls):
-    if not text or not repls:
-        return text
-    for src, dst in repls:
-        flags = re.IGNORECASE if src == src.lower() else 0
-        pat = re.compile(r"\b" + re.escape(src) + r"\b", flags=flags)
-        text = pat.sub(lambda _m, d=dst: d, text)
-    return text
+    return features.apply_replacements(text, repls)
+
+
+def read_snippets():
+    return features.read_snippets(SNIPPETS_PATH)
 
 
 def polish_local(text):
@@ -699,13 +731,24 @@ def smart_polish(text, api_key, words, model=None, timeout=4.5):
         return text
     model = model or os.environ.get("DICTATE_POLISH_MODEL", "openai/gpt-oss-20b")
     vocab_hint = f"\nKnown vocabulary spellings (always preserve exact spelling/casing): {', '.join(words[-60:])}" if words else ""
+    if features.uses_roman_output(output_mode()):
+        script_rule = (
+            "- Always output in Latin script only (English or natural casual Roman Hinglish). "
+            "If any part of the input is in Devanagari (Hindi) or Urdu/Arabic script, "
+            "transliterate it accurately into natural casual Roman Hinglish — do NOT translate Hindi into English."
+        )
+    else:
+        script_rule = (
+            "- Keep Hindi speech in Devanagari script. Do not romanize or translate Hindi. "
+            "Keep English words in Latin script."
+        )
     sys_msg = (
         "You are a mitthu cleanup filter. Clean the user's dictated text ONLY:\n"
         "- Remove filler words (um, uh, ah, er) and obvious stutters.\n"
         "- Fix punctuation, capitalization, and spacing.\n"
         "- If the speaker clearly corrects themselves mid-sentence, keep only the intended correction.\n"
-        "- Preserve exact meaning, language, and Roman Hinglish words (do NOT translate Hindi to English).\n"
-        "- Always output in Latin script only (English or natural casual Roman Hinglish). If any part of the input is in Devanagari (Hindi) or Urdu/Arabic script, transliterate it accurately into natural casual Roman Hinglish — do NOT translate Hindi into English.\n"
+        "- Preserve exact meaning and language (do NOT translate Hindi to English).\n"
+        + script_rule + "\n"
         "- Do NOT answer questions or add commentary, quotes, or prefixes.\n"
         "- Output ONLY the cleaned text."
         + vocab_hint
@@ -758,6 +801,247 @@ def smart_polish(text, api_key, words, model=None, timeout=4.5):
     except Exception as exc:
         log(f"polish skipped ({type(exc).__name__})")
         return text
+
+
+def rewrite_with_groq(text, instruction, api_key, model=None, timeout=6.0):
+    """Run a spoken edit command through the configured Groq chat model."""
+    if not text or not instruction or not api_key:
+        return None
+    model = model or os.environ.get("DICTATE_POLISH_MODEL", "openai/gpt-oss-20b")
+    if features.uses_roman_output(output_mode()):
+        script_rule = "Write in Latin/Roman script (natural Roman Hinglish for Hindi) unless the instruction explicitly asks for Hindi/Devanagari."
+    else:
+        script_rule = "Keep Hindi in Devanagari and English in Latin unless the instruction explicitly asks for another script."
+    sys_msg = (
+        "You are a mitthu text editor. Follow the user's edit instruction exactly and output ONLY "
+        "the edited text. Preserve the original meaning unless the instruction changes it. "
+        + script_rule + " Do not add commentary, quotes, or prefixes."
+    )
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "reasoning_effort": "low",
+        "max_completion_tokens": 768,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": f"Instruction: {instruction}\n\nText:\n{text}"},
+        ],
+    }
+    req = urllib.request.Request(
+        GROQ_CHAT_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "curl/8.5.0",
+        },
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        out = (data["choices"][0]["message"]["content"] or "").strip()
+        if out.startswith('"') and out.endswith('"'):
+            out = out[1:-1].strip()
+        if not out or len(out) > max(160, len(text) * 4 + 80):
+            return None
+        low = out.lower()
+        for bad in ("here is the ", "edited text:", "sure,", "i cannot", "as an ai"):
+            if low.startswith(bad):
+                return None
+        log(f"command=ok model={model} dt={time.monotonic()-t0:.2f}s")
+        return out
+    except Exception as exc:
+        log(f"command failed ({type(exc).__name__})")
+        return None
+
+
+def load_last_session():
+    try:
+        with open(LAST_SESSION_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def editable_last_session(target_identity, max_age_secs=900):
+    """Return the previous insertion only if it is recent and in the same window."""
+    data = load_last_session()
+    if not data or data.get("inserted") is not True:
+        return None
+    if not target_identity or data.get("target") != target_identity:
+        return None
+    try:
+        if time.time() - float(data.get("ts", 0)) > max_age_secs:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data.get("text"), str) or not data["text"]:
+        return None
+    return data
+
+
+def write_last_session(text, monitor, target_identity, inserted):
+    try:
+        tmp_sf = LAST_SESSION_PATH + f".tmp.{os.getpid()}"
+        with open(tmp_sf, "w", encoding="utf-8") as sf:
+            json.dump(
+                {
+                    "ts": time.time(),
+                    "text": text,
+                    "monitor": monitor,
+                    "target": target_identity or "",
+                    "inserted": bool(inserted),
+                },
+                sf,
+                ensure_ascii=False,
+            )
+        os.chmod(tmp_sf, 0o600)
+        os.replace(tmp_sf, LAST_SESSION_PATH)
+    except OSError:
+        pass
+
+
+def resolve_voice_command(command, remainder, last_session=None, ai_rewriter=None):
+    """Plan one spoken edit command without performing desktop side effects."""
+    if command == "undo":
+        if not last_session:
+            return {"action": "error", "message": "Nothing to undo"}
+        return {"action": "error", "message": "Use Undo in your editor. Original unchanged."}
+    base = remainder if remainder else (
+        last_session.get("text", "") if last_session else ""
+    )
+    if not base:
+        return {"action": "error", "message": "Speak the text or use this after a dictation"}
+    out = features.rewrite_text(base, command)
+    if out is None and ai_rewriter is not None:
+        out = ai_rewriter(base, command)
+    if out is None:
+        return {"action": "error", "message": "This command needs cloud AI"}
+    out = (out or "").strip()
+    if not out:
+        return {"action": "error", "message": "Nothing to rewrite"}
+    if remainder:
+        return {"action": "insert", "text": out}
+    return {"action": "review", "text": out}
+
+
+def record_dictation_history(text, duration_secs, mode, style, target_identity):
+    def enabled(name):
+        return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+    # Older settings used a master switch. Never promote a disabled transcript preference.
+    legacy = "DICTATE_SAVE_STATS" not in os.environ
+    counts = enabled("DICTATE_SAVE_HISTORY" if legacy else "DICTATE_SAVE_STATS")
+    save_text = enabled("DICTATE_HISTORY_TEXT") and (not legacy or counts)
+    if not (counts or save_text):
+        return
+    try:
+        words = features.word_count(text)
+        if counts:
+            features.update_stats(STATS_PATH, words, duration_secs=max(0.0, duration_secs))
+        if save_text:
+            features.append_history(HISTORY_PATH, text, words=words, duration_secs=max(0.0, duration_secs),
+                                    mode=mode, style=style, save_text=True, limit=50)
+    except Exception as exc:
+        log(f"history save failed ({type(exc).__name__})")
+
+
+def review_rewrite(text):
+    """No reliable caret/range API on Wayland. Only copy after explicit review."""
+    if cancel_event.is_set() or not text:
+        return False
+    try:
+        with subprocess.Popen(
+            ["zenity", "--text-info", "--title=Mitthu · Review rewrite",
+             "--ok-label=Copy", "--cancel-label=Cancel", "--timeout=60",
+             "--width=520", "--height=260"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as dialog:
+            data = text.encode()
+            while not cancel_event.is_set():
+                try:
+                    dialog.communicate(data, timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None
+            if cancel_event.is_set():
+                dialog.terminate()
+                return False
+            return dialog.returncode == 0 and not cancel_event.is_set() and copy_to_clipboard(text)
+    except OSError:
+        notify_fallback("Mitthu", "Review unavailable. Original unchanged.")
+        return False
+
+
+def first_transcript(cloud, local, delay, on_local=None):
+    """One session owns the result. Workers never type or update the UI."""
+    results = queue.Queue()
+    finished = threading.Event()
+    pending = set()
+
+    def launch(name, fn):
+        def worker():
+            try:
+                value = fn(finished)
+            except Exception as exc:
+                log(f"{name} failed ({type(exc).__name__})")
+                value = ""
+            results.put((name, value))
+        pending.add(name)
+        threading.Thread(target=worker, daemon=True).start()
+
+    try:
+        if cancel_event.is_set():
+            return "", "cancelled"
+        if cloud:
+            launch("cloud", cloud)
+        deadline = time.monotonic() + delay if delay is not None else None
+        while not cancel_event.is_set():
+            if local and (not pending or local_requested.is_set() or
+                          (deadline is not None and time.monotonic() >= deadline)):
+                if pending and on_local:
+                    on_local()
+                launch("local", local)
+                local = None
+            if not pending:
+                return "", "empty"
+            try:
+                name, value = results.get(timeout=0.04)
+            except queue.Empty:
+                continue
+            pending.remove(name)
+            usable = clean_whisper_text(value) if isinstance(value, str) else ""
+            if usable and usable.lower() not in ("you", "you."):
+                return value, name
+        return "", "cancelled"
+    finally:
+        finished.set()
+
+
+def bounded_polish(text, api_key, words, budget):
+    """Discard late polish, including when a socket ignores its deadline."""
+    if cancel_event.is_set() or budget < 0.25:
+        return text
+    result = queue.Queue()
+    def polish():
+        try:
+            result.put(smart_polish(text, api_key, words, timeout=budget))
+        except Exception:
+            result.put(text)
+    end = time.monotonic() + budget
+    threading.Thread(target=polish, daemon=True).start()
+    while not cancel_event.is_set():
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            return result.get(timeout=min(0.04, remaining))
+        except queue.Empty:
+            continue
+    return text
 
 
 def resume_media():
@@ -903,23 +1187,46 @@ def restore_window(identity):
     return False
 
 
-def type_text(text, target_identity):
+def type_text(text, target_identity, stopped_at=None):
     # Paste once to preserve Unicode and avoid browser shortcuts from typed letters.
     if not target_identity:
         log("no original window identity; insertion skipped")
         return False
+    if cancel_event.is_set():
+        return False
     previous_clipboard = read_clipboard_text()
+    if cancel_event.is_set():
+        return False
     if not copy_to_clipboard(text):
         log("clipboard copy failed; insertion skipped")
         return False
+
+    def cancelled():
+        if not cancel_event.is_set():
+            return False
+        if read_clipboard_text() == text:
+            if previous_clipboard:
+                restore_clipboard(previous_clipboard)
+            else:
+                copy_to_clipboard("")
+        return True
+
+    if cancelled():
+        return False
     if active_window_identity() != target_identity and not restore_window(target_identity):
+        if cancelled():
+            return False
         log("original window unavailable; text left on clipboard")
         return False
     if active_window_identity() != target_identity:
+        if cancelled():
+            return False
         log("focus changed before paste; text left on clipboard")
         return False
     env = os.environ.copy()
     env["YDOTOOL_SOCKET"] = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/mitthu-runtime-{os.getuid()}"), ".ydotool_socket")
+    if cancelled():
+        return False
     pasted = False
     try:
         result = subprocess.run(
@@ -927,6 +1234,8 @@ def type_text(text, target_identity):
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
         )
         pasted = result.returncode == 0
+        if pasted and stopped_at is not None:
+            log(f"paste_dispatched elapsed={time.monotonic()-stopped_at:.3f}s")
     except (OSError, subprocess.TimeoutExpired):
         pass
     finally:
@@ -940,7 +1249,7 @@ def type_text(text, target_identity):
         if previous_clipboard and previous_clipboard != text:
             # Give the focused app time to consume the paste before restoring the snapshot.
             time.sleep(0.35)
-            if restore_clipboard(previous_clipboard):
+            if read_clipboard_text() == text and restore_clipboard(previous_clipboard):
                 log("clipboard restored")
         return True
     log("paste shortcut failed; text left on clipboard")
@@ -1041,6 +1350,7 @@ def run_session():
 
     stop_event.clear()
     cancel_event.clear()
+    local_requested.clear()
     session_id = uuid.uuid4().hex[:8]
     start_ts = time.monotonic()
     phase_state = {"name": "starting"}
@@ -1071,6 +1381,7 @@ def run_session():
 
     signal.signal(signal.SIGUSR1, on_stop)
     signal.signal(signal.SIGUSR2, on_cancel)
+    signal.signal(signal.SIGURG, lambda *_: local_requested.set())
     signal.signal(signal.SIGTERM, on_stop)
     signal.signal(signal.SIGINT, on_stop)
 
@@ -1094,6 +1405,7 @@ def run_session():
     focus_ms = int((time.monotonic() - focus_t0) * 1000)
     monitor_holder = [monitor]
     lang = os.environ.get("DICTATE_LANG", "auto")
+    speech_lang = features.language_for_whisper(lang)
     preview_lang = os.environ.get("DICTATE_PREVIEW_LANG", "hi").strip() or "hi"
     engine_pref = os.environ.get("DICTATE_ENGINE", "groq").strip().lower()
     allow_cloud = engine_pref != "local"
@@ -1112,6 +1424,9 @@ def run_session():
     gemini_key = provider_env.get("GEMINI_API_KEY", "") if allow_cloud else ""
     words = read_words()
     repls = read_replacements()
+    snippets = read_snippets()
+    style = features.normalize_style(os.environ.get("DICTATE_STYLE", "default"))
+    command_mode = os.environ.get("DICTATE_COMMAND_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
     prompt = build_prompt(words)
 
     pill_ok = send_pill({
@@ -1377,6 +1692,8 @@ def run_session():
                 if pill_ok:
                     send_pill({"cmd": "level", "sid": session_id, "level": round(lvl, 3)})
     finally:
+        stopped_at = time.monotonic()
+        stop_event.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -1423,101 +1740,112 @@ def run_session():
                 "cmd": "update",
                 "sid": session_id,
                 "state": "transcribing",
-                "text": last_preview_text or "Transcribing…",
+                "text": last_preview_text or "Transcribing… Esc to cancel",
             })
         else:
             notify_fallback("Mitthu", "Transcribing…")
 
-        # Wait for an in-flight local preview so it does not compete with final STT.
-        if prev_thread.is_alive():
-            prev_thread.join(timeout=2.2 if preview_mode == "local" else 0.2)
+        # A preview may still be in flight. Its results are gated by stop_event.
+        def cloud_stt(finished):
+            raw_text = ""
+            stt_ok = False
+            cloud_deadline = time.monotonic() + min(55.0, max(22.0, 18.0 + audio_secs * 0.12))
+            per_timeout = min(40.0, max(12.0, 10.0 + audio_secs * 0.4))
 
-        raw_text = ""
-        stt_ok = False
-        cloud_deadline = time.monotonic() + min(55.0, max(22.0, 18.0 + audio_secs * 0.12))
-        per_timeout = min(40.0, max(12.0, 10.0 + audio_secs * 0.4))
+            def cloud_left():
+                return cloud_deadline - time.monotonic()
 
-        def cloud_left():
-            return cloud_deadline - time.monotonic()
+            # Stage 1: Groq (whisper-large-v3-turbo -> whisper-large-v3)
+            if api_key and not finished.is_set() and not cancel_event.is_set():
+                if len(wav_bytes) > CLOUD_MAX_WAV_BYTES:
+                    log(f"groq skipped: wav {len(wav_bytes)}B over cloud limit")
+                else:
+                    for model_used in pick_groq_models(for_preview=False):
+                        if finished.is_set() or cancel_event.is_set():
+                            return ""
+                        left = cloud_left()
+                        if left < 3.0:
+                            log("cloud deadline reached before groq")
+                            break
+                        try:
+                            t0 = time.monotonic()
+                            raw_text = groq_transcribe(
+                                wav_bytes, api_key, prompt, lang=speech_lang, model=model_used,
+                                timeout=min(per_timeout, left),
+                            )
+                            log(f"engine=groq model={model_used} status=200 dt={time.monotonic()-t0:.2f}s")
+                            stt_ok = bool(raw_text and raw_text.strip())
+                            if stt_ok:
+                                break
+                        except Exception as exc:
+                            log(f"groq {model_used} failed ({type(exc).__name__})")
+                    if not stt_ok:
+                        log("groq unavailable, trying fallback providers")
 
-        # Stage 1: Groq (whisper-large-v3-turbo -> whisper-large-v3)
-        if allow_cloud and api_key:
-            if len(wav_bytes) > CLOUD_MAX_WAV_BYTES:
-                log(f"groq skipped: wav {len(wav_bytes)}B over cloud limit")
-            else:
-                for model_used in pick_groq_models(for_preview=False):
-                    left = cloud_left()
-                    if left < 3.0:
-                        log("cloud deadline reached before groq")
-                        break
+            # Stage 2: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo)
+            if not stt_ok and not finished.is_set() and not cancel_event.is_set() and cf_account_id and cf_token and not is_in_cooldown("cf:whisper"):
+                if len(wav_bytes) > INLINE_MAX_WAV_BYTES:
+                    log("cloudflare skipped: wav too large for inline payload")
+                elif cloud_left() < 3.0:
+                    log("cloud deadline reached before cloudflare")
+                else:
                     try:
                         t0 = time.monotonic()
-                        raw_text = groq_transcribe(
-                            wav_bytes, api_key, prompt, lang=lang, model=model_used,
-                            timeout=min(per_timeout, left),
+                        raw_text = cloudflare_transcribe(
+                            wav_bytes, cf_account_id, cf_token, prompt, lang=speech_lang,
+                            timeout=min(per_timeout, cloud_left()),
                         )
-                        log(f"engine=groq model={model_used} status=200 dt={time.monotonic()-t0:.2f}s")
+                        log(f"engine=cloudflare model={CF_STT_MODEL} dt={time.monotonic()-t0:.2f}s")
                         stt_ok = bool(raw_text and raw_text.strip())
-                        if stt_ok:
-                            break
                     except Exception as exc:
-                        log(f"groq {model_used} failed ({type(exc).__name__})")
-                if not stt_ok:
-                    log("groq unavailable, trying fallback providers")
+                        log(f"cloudflare failed ({type(exc).__name__})")
 
-        # Stage 2: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo)
-        if not stt_ok and allow_cloud and cf_account_id and cf_token and not is_in_cooldown("cf:whisper"):
-            if len(wav_bytes) > INLINE_MAX_WAV_BYTES:
-                log("cloudflare skipped: wav too large for inline payload")
-            elif cloud_left() < 3.0:
-                log("cloud deadline reached before cloudflare")
-            else:
-                try:
-                    t0 = time.monotonic()
-                    raw_text = cloudflare_transcribe(
-                        wav_bytes, cf_account_id, cf_token, prompt, lang=lang,
-                        timeout=min(per_timeout, cloud_left()),
-                    )
-                    log(f"engine=cloudflare model={CF_STT_MODEL} dt={time.monotonic()-t0:.2f}s")
-                    stt_ok = bool(raw_text and raw_text.strip())
-                except Exception as exc:
-                    log(f"cloudflare failed ({type(exc).__name__})")
-
-        # Stage 3: Google AI Studio (gemini-3.5-flash-lite)
-        gemini_model = os.environ.get("DICTATE_GEMINI_MODEL", GEMINI_STT_MODEL)
-        if not stt_ok and allow_cloud and gemini_key and not is_in_cooldown(f"gemini:{gemini_model}"):
-            if len(wav_bytes) > INLINE_MAX_WAV_BYTES:
-                log("gemini skipped: wav too large for inline payload")
-            elif cloud_left() < 3.0:
-                log("cloud deadline reached before gemini")
-            else:
-                try:
-                    t0 = time.monotonic()
-                    raw_text = gemini_transcribe(
-                        wav_bytes, gemini_key, words, model=gemini_model,
-                        timeout=min(per_timeout, cloud_left()),
-                    )
-                    log(f"engine=gemini model={gemini_model} dt={time.monotonic()-t0:.2f}s")
-                    stt_ok = bool(raw_text and raw_text.strip())
-                except Exception as exc:
-                    log(f"gemini failed ({type(exc).__name__})")
+            # Stage 3: Google AI Studio (gemini-3.5-flash-lite)
+            gemini_model = os.environ.get("DICTATE_GEMINI_MODEL", GEMINI_STT_MODEL)
+            if not stt_ok and not finished.is_set() and not cancel_event.is_set() and gemini_key and not is_in_cooldown(f"gemini:{gemini_model}"):
+                if len(wav_bytes) > INLINE_MAX_WAV_BYTES:
+                    log("gemini skipped: wav too large for inline payload")
+                elif cloud_left() < 3.0:
+                    log("cloud deadline reached before gemini")
+                else:
+                    try:
+                        t0 = time.monotonic()
+                        raw_text = gemini_transcribe(
+                            wav_bytes, gemini_key, words, model=gemini_model,
+                            timeout=min(per_timeout, cloud_left()),
+                        )
+                        log(f"engine=gemini model={gemini_model} dt={time.monotonic()-t0:.2f}s")
+                        stt_ok = bool(raw_text and raw_text.strip())
+                    except Exception as exc:
+                        log(f"gemini failed ({type(exc).__name__})")
+            return raw_text
 
         local_timeout = min(120.0, max(30.0, 15.0 + audio_secs * 1.2))
-        # Stage 4: Persistent local whisper-server (127.0.0.1:8178)
-        if not stt_ok:
-            try:
-                raw_text = whisper_server_transcribe(
-                    wav_bytes, prompt, lang=lang, timeout=local_timeout
-                )
-                stt_ok = bool(raw_text and raw_text.strip())
-            except Exception as exc:
-                log(f"whisper-server failed ({type(exc).__name__}), falling back to whisper-cli")
+        def local_stt(finished):
+            if finished.is_set() or cancel_event.is_set():
+                return ""
+            return whisper_server_transcribe(wav_bytes, prompt, lang=speech_lang, timeout=local_timeout)
+
+        def show_local():
+            if pill_ok:
+                send_pill({"cmd": "update", "sid": session_id, "state": "transcribing",
+                           "text": "Trying local Whisper… Esc to cancel"})
+
+        online = allow_cloud and (api_key or (cf_account_id and cf_token) or gemini_key)
+        short_clip = len(full_pcm) <= 10 * BYTES_PER_SEC
+        delay = max(0.0, SHORT_CLIP_FALLBACK_SECS - (time.monotonic() - stopped_at)) if short_clip else None
+        raw_text, winner = first_transcript(
+            cloud_stt if online else None, local_stt, delay, show_local
+        )
+        stt_ok = bool(raw_text)
+        if cancel_event.is_set():
+            return 0
 
         # Stage 5: Safety-net local whisper-cli
         if not stt_ok:
             try:
                 raw_text = local_transcribe(
-                    wav_path, prompt, lang=lang, timeout=min(180.0, local_timeout + 30.0)
+                    wav_path, prompt, lang=speech_lang, timeout=min(180.0, local_timeout + 30.0)
                 )
             except Exception as exc:
                 log(f"local transcribe failed: {type(exc).__name__}")
@@ -1529,16 +1857,69 @@ def run_session():
                 send_pill({"cmd": "hide", "sid": session_id})
             return 0
 
+        elapsed = time.monotonic() - stopped_at
+        log(f"final_stt={winner if stt_ok else 'cli'} elapsed={elapsed:.3f}s")
         text = postprocess_basic(raw_text, repls)
+        # Parse commands before polish can turn them into ordinary dictation.
+        command, remainder = features.parse_command(text) if command_mode and text else (None, "")
+        if text and not command and not local_requested.is_set() and allow_cloud and api_key and winner == "cloud":
+            budget = min(1.0, 2.6 - (time.monotonic() - stopped_at)) if short_clip else 4.5
+            polished = bounded_polish(text, api_key, words, budget)
+            text = apply_replacements(polished, repls).strip()
+        if cancel_event.is_set():
+            return 0
 
-        if text and text.lower() not in ("you", "you."):
-            # Smart Polish uses Groq only when cloud use is allowed (never in offline mode).
-            if allow_cloud and api_key:
-                polished = smart_polish(text, api_key, words)
-                # Always re-apply explicit learned replacements after polish
-                text = apply_replacements(polished, repls).strip()
+        if command:
+            session = editable_last_session(target_identity)
 
-        private_write(LAST_TEXT_PATH, text + "\n")
+            def ai_rewriter(base, cmd):
+                if not (allow_cloud and api_key):
+                    return None
+                instruction = features.command_instruction(cmd)
+                if not instruction:
+                    return None
+                return rewrite_with_groq(base, instruction, api_key)
+
+            plan = resolve_voice_command(command, remainder, session, ai_rewriter)
+            if cancel_event.is_set():
+                return 0
+            if plan.get("action") == "error":
+                msg = plan.get("message", "Command failed")
+                log(f"command rejected: {command} ({msg})")
+                if pill_ok:
+                    send_pill({
+                        "cmd": "toast",
+                        "sid": session_id,
+                        "kind": "warn",
+                        "text": msg,
+                        "monitor": monitor_holder[0],
+                        "ms": 2400,
+                    })
+                    pill_finished = True
+                else:
+                    notify_fallback("Mitthu", msg, ms=2400)
+                return 0
+            text = apply_replacements(plan.get("text", ""), repls).strip()
+            if plan["action"] == "review":
+                set_phase("review")
+                if pill_ok:
+                    send_pill({"cmd": "hide", "sid": session_id})
+                    pill_finished = True
+                if review_rewrite(text):
+                    notify_fallback("Mitthu", "Rewrite copied. Select the original and paste.")
+                return 0
+        else:
+            text = features.process_dictation(
+                text,
+                mode=output_mode(),
+                style=style,
+                snippets=snippets,
+                replacements=repls,
+                words=words,
+            )
+
+        if cancel_event.is_set():
+            return 0
         if log_text_enabled():
             log(f"text: {text}")
         else:
@@ -1560,8 +1941,12 @@ def run_session():
             return 0
 
         set_phase("typing")
-        typed_ok = type_text(text, target_identity)
+        typed_ok = type_text(text, target_identity, stopped_at)
         set_phase("done")
+        if cancel_event.is_set() and not typed_ok:
+            return 0
+        if not typed_ok:
+            private_write(LAST_TEXT_PATH, text + "\n")
         short = text if len(text) <= 58 else "…" + text[-57:]
         if pill_ok:
             if typed_ok:
@@ -1579,20 +1964,19 @@ def run_session():
         elif not typed_ok:
             notify_fallback("Mitthu", "Copied — press Ctrl+V to paste", ms=3000)
 
+        if typed_ok:
+            record_dictation_history(
+                text,
+                audio_secs,
+                lang,
+                f"command:{command}" if command else style,
+                target_identity,
+            )
+
         # Flush pause before opening the 25s auto-learner window so our own ydotool keys are ignored
         time.sleep(0.3)
-        try:
-            tmp_sf = LAST_SESSION_PATH + f".tmp.{os.getpid()}"
-            with open(tmp_sf, "w", encoding="utf-8") as sf:
-                json.dump(
-                    {"ts": time.time(), "text": text, "monitor": monitor_holder[0]},
-                    sf,
-                    ensure_ascii=False,
-                )
-            os.chmod(tmp_sf, 0o600)
-            os.replace(tmp_sf, LAST_SESSION_PATH)
-        except OSError:
-            pass
+        if typed_ok and (command_mode or os.environ.get("DICTATE_AUTO_LEARN") == "1"):
+            write_last_session(text, monitor_holder[0], target_identity, True)
         return 0
     except Exception as exc:
         log(f"engine error: {safe_error(exc)}")

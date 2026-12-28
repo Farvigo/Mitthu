@@ -1,6 +1,11 @@
 package app.farvigo.mitthu;
 
 import android.Manifest;
+import android.app.AlertDialog;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.view.View;
+import android.content.SharedPreferences;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Intent;
@@ -32,13 +37,20 @@ public class SetupActivity extends Activity {
     private LinearLayout page;
     private TextView status;
     private Button mic;
+    private Button bubble;
+    private TextView bubbleHelp;
+    private final Runnable connectionChanged = this::refreshStatus;
     private TextView downloadStatus;
     private TextView languageStatus;
     private TextView languageHint;
+    private CheckBox autoRoman;
+    private TextView historySummary;
     private SpeechRecognizer downloader;
     private SpeechRecognizer probe;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int checkToken;
+    private boolean resumed;
+    private final Handler packHandler = new Handler(Looper.getMainLooper());
     private ArrayDeque<String> checkQueue;
     private ArrayList<String> checkParts;
     private int downloadToken;
@@ -90,9 +102,10 @@ public class SetupActivity extends Activity {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
         });
-        button("2  ·  Enable voice bubble", () ->
+        bubble = button(bubbleLabel(false), () ->
             startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        page.addView(text("Find Mitthu Voice Bubble in Accessibility and enable it. If it is greyed out, open App info → ⋮ → Allow restricted settings, when Android offers that option.", 14, BubbleStyle.PAPER));
+        bubbleHelp = text("Find Mitthu Voice Bubble in Accessibility and enable it. If it is greyed out, open App info → ⋮ → Allow restricted settings, when Android offers that option.", 14, BubbleStyle.PAPER);
+        page.addView(bubbleHelp);
         button("Open Mitthu App info", () -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:" + getPackageName()))));
         page.addView(text("Language", 20, BubbleStyle.MINT));
@@ -113,12 +126,18 @@ public class SetupActivity extends Activity {
             }
         });
         page.addView(group);
+        autoRoman = option("Write Hindi in Roman letters in Auto", SpeechMode.AUTO_ROMAN);
+        autoRoman.setOnCheckedChangeListener((v, checked) -> {
+            prefs().edit().putBoolean(SpeechMode.AUTO_ROMAN, checked).apply();
+            updateLanguageHint();
+        });
         languageHint = text("", 14, BubbleStyle.PAPER);
         page.addView(languageHint);
         updateLanguageHint();
         if (Build.VERSION.SDK_INT >= 33) {
             languageStatus = text("", 14, BubbleStyle.MINT);
             page.addView(languageStatus);
+            languageStatus.setOnClickListener(v -> refreshLanguageStatus());
             button("Download speech languages for this mode", this::downloadLanguage);
             downloadStatus = text("Android may ask for download approval.", 14, BubbleStyle.PAPER);
             page.addView(downloadStatus);
@@ -128,7 +147,82 @@ public class SetupActivity extends Activity {
         page.addView(text("Speech stays on the device with Android's on-device recognizer. Password fields are excluded. Pasting uses the clipboard.", 14, BubbleStyle.PAPER));
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
             page.addView(text("On-device speech recognition is unavailable on this phone.", 14, BubbleStyle.MINT));
+        button("Try a sample without the mic", this::practice);
+        page.addView(text("Private history", 20, BubbleStyle.MINT));
+        page.addView(text("Optional, on this phone only. Only successful insertions count. No audio is saved. Turning a switch off keeps older entries until you clear them.", 14, BubbleStyle.PAPER));
+        option("Count dictations and words", LocalHistory.COUNTS);
+        option("Save the last 50 inserted texts", LocalHistory.TEXT);
+        historySummary = text("", 14, BubbleStyle.PAPER);
+        page.addView(historySummary);
+        button("View saved texts", this::showHistory);
+        button("Clear history and counts", () -> new AlertDialog.Builder(this)
+            .setTitle("Clear saved texts and counts on this phone?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear", (dialog, which) -> {
+                new LocalHistory(this).clear();
+                refreshHistory();
+            }).show());
         setContentView(scroll);
+    }
+
+    private SharedPreferences prefs() { return getSharedPreferences("settings", MODE_PRIVATE); }
+
+    private CheckBox option(String label, String key) {
+        CheckBox check = new CheckBox(this);
+        check.setText(label);
+        check.setTextColor(BubbleStyle.WHITE);
+        check.setButtonTintList(android.content.res.ColorStateList.valueOf(BubbleStyle.MINT));
+        check.setChecked(prefs().getBoolean(key, false));
+        check.setOnCheckedChangeListener((v, on) -> prefs().edit().putBoolean(key, on).apply());
+        page.addView(check);
+        return check;
+    }
+
+    private void refreshHistory() {
+        historySummary.setText(new LocalHistory(this).summary());
+    }
+
+    private void showHistory() {
+        List<String> entries = new LocalHistory(this).recent();
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("Saved on this phone")
+            .setNegativeButton("Close", null);
+        if (entries.isEmpty()) builder.setMessage("No saved texts.");
+        else builder.setItems(entries.toArray(new String[0]), (dialog, i) -> {
+            AlertDialog detail = new AlertDialog.Builder(this).setTitle("Saved text")
+                .setMessage(entries.get(i)).setPositiveButton("Close", null).create();
+            detail.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+            detail.show();
+            ((TextView)detail.findViewById(android.R.id.message)).setTextIsSelectable(true);
+        });
+        AlertDialog list = builder.create();
+        list.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        list.show();
+    }
+
+    private void practice() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(10), dp(20), dp(10));
+        EditText first = new EditText(this);
+        first.setHint("Original field");
+        EditText second = new EditText(this);
+        second.setHint("Other field");
+        for (EditText field : new EditText[]{first, second}) {
+            field.setShowSoftInputOnFocus(false);
+            field.setSaveEnabled(false);
+            box.addView(field);
+        }
+        Button preview = new Button(this);
+        preview.setText("Preview sample");
+        preview.setOnClickListener(v -> MitthuBubbleService.practice(this));
+        box.addView(preview);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Try dictation")
+            .setMessage("Tap Preview, then ✓ to paste. Try switching fields before ✓ to test recovery. Samples stay out of history. Pasting replaces the clipboard.")
+            .setView(box).setNegativeButton("Close", null).create();
+        dialog.getWindow().setGravity(android.view.Gravity.TOP);
+        dialog.setOnDismissListener(v -> MitthuBubbleService.endPractice());
+        dialog.show();
+        first.requestFocus();
     }
 
     private String currentMode() {
@@ -136,10 +230,19 @@ public class SetupActivity extends Activity {
     }
 
     private void updateLanguageHint() {
-        if (languageHint != null) languageHint.setText(SpeechMode.hint(currentMode()));
+        String mode = currentMode();
+        boolean auto = SpeechMode.AUTO.equals(mode);
+        autoRoman.setVisibility(auto ? View.VISIBLE : View.GONE);
+        String hint = auto && autoRoman.isChecked() ? "Hindi and English in Roman letters." : SpeechMode.hint(mode);
+        if (auto || SpeechMode.HINGLISH.equals(mode)) {
+            hint = Build.VERSION.SDK_INT >= 34 ? "Android can switch between Hindi and English when supported."
+                : "This Android version listens in one language at a time.";
+            hint += " Example → " + SpeechMode.format("कल meeting ५ बजे है।", mode, autoRoman.isChecked());
+        }
+        languageHint.setText(hint);
     }
 
-    private boolean containsTag(List<String> tags, String wanted) {
+    private static boolean containsTag(List<String> tags, String wanted) {
         if (tags == null) return false;
         String target = wanted.replace('_', '-').toLowerCase(Locale.ROOT);
         for (String tag : tags) {
@@ -148,58 +251,82 @@ public class SetupActivity extends Activity {
         return false;
     }
 
-    @TargetApi(33)
-    private String packStatus(RecognitionSupport support, String tag) {
-        if (containsTag(support.getInstalledOnDeviceLanguages(), tag)) return "ready";
-        if (containsTag(support.getPendingOnDeviceLanguages(), tag)) return "downloading";
-        if (containsTag(support.getSupportedOnDeviceLanguages(), tag)) return "download needed";
+    static String packStatus(String tag, List<String> installed, List<String> pending,
+                             List<String> supported) {
+        if (containsTag(installed, tag)) return "ready";
+        if (containsTag(pending, tag)) return "downloading";
+        if (containsTag(supported, tag)) return "download needed";
         return "not supported";
     }
 
+    private void closeProbe() {
+        // Invalidate callbacks before destroying the recognizer, including late timeouts.
+        checkToken++;
+        packHandler.removeCallbacksAndMessages(null);
+        if (probe != null) { probe.destroy(); probe = null; }
+    }
+
     private void refreshLanguageStatus() {
-        if (languageStatus == null) return;
-        if (Build.VERSION.SDK_INT < 33) return;
+        if (!resumed || languageStatus == null || Build.VERSION.SDK_INT < 33) return;
+        closeProbe();
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
             languageStatus.setText("On-device speech recognition is unavailable on this phone.");
             return;
         }
-        checkToken++;
-        final int token = checkToken;
         checkQueue = new ArrayDeque<>(SpeechMode.languages(currentMode()));
         checkParts = new ArrayList<>();
         languageStatus.setText("Checking speech language packs…");
-        if (probe == null) probe = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
-        checkNextLanguage(token);
+        checkNextLanguage(0);
     }
 
     @TargetApi(33)
-    private void checkNextLanguage(int token) {
-        if (token != checkToken) return;
-        if (checkQueue == null || checkQueue.isEmpty()) {
+    private void checkNextLanguage(int attempt) {
+        if (checkQueue.isEmpty()) {
+            closeProbe();
             languageStatus.setText("Speech packs: " + String.join(" · ", checkParts));
             return;
         }
-        final String tag = checkQueue.removeFirst();
-        final String label = SpeechMode.languageLabel(tag);
+        final int token = ++checkToken;
+        final String tag = checkQueue.getFirst();
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag);
+        packHandler.postDelayed(() -> probeFailed(token, attempt, "timeout"), 4000);
         try {
+            // Never reuse the binding across backgrounding or a failed support check.
+            if (probe == null) probe = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
             probe.checkRecognitionSupport(intent, getMainExecutor(), new RecognitionSupportCallback() {
                 @Override public void onError(int error) {
-                    if (token != checkToken) return;
-                    checkParts.add(label + ": status unavailable");
-                    checkNextLanguage(token);
+                    probeFailed(token, attempt, Integer.toString(error));
                 }
                 @Override public void onSupportResult(RecognitionSupport support) {
                     if (token != checkToken) return;
-                    checkParts.add(label + ": " + packStatus(support, tag));
-                    checkNextLanguage(token);
+                    finishPack(packStatus(tag, support.getInstalledOnDeviceLanguages(),
+                        support.getPendingOnDeviceLanguages(), support.getSupportedOnDeviceLanguages()));
                 }
             });
         } catch (RuntimeException ex) {
-            languageStatus.setText("Speech pack status unavailable. Use the download button.");
+            probeFailed(token, attempt, ex.getClass().getSimpleName());
         }
+    }
+
+    @TargetApi(33)
+    private void probeFailed(int token, int attempt, String reason) {
+        if (token != checkToken) return;
+        android.util.Log.w("MitthuPacks", "Support check failed (" + reason + "), attempt " + (attempt + 1));
+        closeProbe();
+        if (attempt == 0) {
+            packHandler.postDelayed(() -> checkNextLanguage(1), 750);
+        } else {
+            finishPack("couldn’t check");
+        }
+    }
+
+    @TargetApi(33)
+    private void finishPack(String result) {
+        packHandler.removeCallbacksAndMessages(null);
+        checkParts.add(SpeechMode.languageLabel(checkQueue.removeFirst()) + ": " + result);
+        checkNextLanguage(0);
     }
 
     private void downloadLanguage() {
@@ -280,22 +407,39 @@ public class SetupActivity extends Activity {
 
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        checkToken++;
+        closeProbe();
         downloadToken++;
         if (downloader != null) { downloader.destroy(); downloader = null; }
-        if (probe != null) { probe.destroy(); probe = null; }
         super.onDestroy();
     }
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
+        refreshHistory();
+        MitthuBubbleService.connectionListener = connectionChanged;
         refreshStatus();
         refreshLanguageStatus();
     }
+    @Override protected void onPause() {
+        resumed = false;
+        closeProbe();
+        if (MitthuBubbleService.connectionListener == connectionChanged)
+            MitthuBubbleService.connectionListener = null;
+        super.onPause();
+    }
+
+    static String bubbleLabel(boolean connected) {
+        return connected ? "✓  Voice bubble enabled" : "2  ·  Enable voice bubble";
+    }
+
     private void refreshStatus() {
         if (status == null) return;
         boolean allowed = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        boolean connected = MitthuBubbleService.connected;
+        bubble.setText(bubbleLabel(connected));
+        bubbleHelp.setVisibility(connected ? android.view.View.GONE : android.view.View.VISIBLE);
         status.setText((allowed ? "● Mic ready" : "○ Mic permission needed") +
-            (MitthuBubbleService.connected ? "    ● Bubble connected" : "    ○ Bubble off"));
+            (connected ? "    ● Bubble connected" : "    ○ Bubble off"));
         if (mic != null) mic.setText(allowed ? "✓  Microphone allowed" : "1  ·  Allow microphone");
     }
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {

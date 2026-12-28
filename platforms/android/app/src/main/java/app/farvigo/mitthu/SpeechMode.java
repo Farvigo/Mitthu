@@ -13,6 +13,7 @@ final class SpeechMode {
     static final String ENGLISH = "english";
     static final String HINDI = "hindi";
     static final String HINGLISH = "hinglish";
+    static final String AUTO_ROMAN = "auto_roman";
     static final String KEY = "speech_mode";
     static final String[] MODES = {AUTO, ENGLISH, HINDI, HINGLISH};
     static final String[] LABELS = {
@@ -51,6 +52,15 @@ final class SpeechMode {
             prefs.getString(KEY, null),
             prefs.getString("language", null),
             prefs.getBoolean("roman", false));
+    }
+
+    static boolean roman(String mode, boolean autoRoman) {
+        return usesRomanOutput(mode) || (AUTO.equals(normalize(mode)) && autoRoman);
+    }
+
+    static String format(String text, String mode, boolean autoRoman) {
+        String cleaned = DictationText.polish(text);
+        return roman(mode, autoRoman) ? RomanHindi.convert(cleaned) : cleaned;
     }
 
     static String hint(String mode) {

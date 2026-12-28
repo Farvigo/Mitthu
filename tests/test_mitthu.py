@@ -92,6 +92,40 @@ class MitthuTests(unittest.TestCase):
             data = (ROOT / "assets" / "icons" / f"{size}x{size}.png").read_bytes()
             self.assertEqual(struct.unpack(">II", data[16:24]), (size, size))
 
+    def test_install_and_uninstall_preserve_config(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config"
+            data = root / "data"
+            user_conf = config / "mitthu"
+            user_conf.mkdir(parents=True)
+            sentinel = user_conf / "settings.env"
+            sentinel.write_text("DICTATE_LANG=auto\n")
+            env = os.environ.copy()
+            env.update({
+                "HOME": str(root),
+                "XDG_CONFIG_HOME": str(config),
+                "XDG_DATA_HOME": str(data),
+            })
+            inst = subprocess.run(["bash", str(ROOT / "install.sh")], env=env,
+                                  capture_output=True, text=True, timeout=15)
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            self.assertTrue((root / ".local" / "lib" / "mitthu" / "bin" / "dictate").is_file())
+            self.assertTrue((data / "applications" / "mitthu.desktop").is_file())
+            self.assertTrue((config / "systemd" / "user" / "mitthu-key.service").is_file())
+            self.assertTrue((data / "icons" / "hicolor" / "256x256" / "apps" / "mitthu.png").is_file())
+
+            uninst = subprocess.run(["bash", str(ROOT / "uninstall.sh"), "--no-stop"], env=env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(uninst.returncode, 0, uninst.stderr)
+            self.assertFalse((root / ".local" / "lib" / "mitthu").exists())
+            self.assertFalse((data / "applications" / "mitthu.desktop").exists())
+            self.assertFalse((config / "systemd" / "user" / "mitthu-key.service").exists())
+            self.assertFalse((data / "icons" / "hicolor" / "256x256" / "apps" / "mitthu.png").exists())
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(), "DICTATE_LANG=auto\n")
+
 
 if __name__ == "__main__":
     unittest.main()

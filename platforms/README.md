@@ -1,6 +1,6 @@
-# Platform prototypes
+# Platform builds
 
-- Windows: `windows/` uses local whisper.cpp and FFmpeg.
-- Android: `android/` uses the device's on-device speech recognizer.
+- **Android (`android/`):** Working beta (`v0.10.0`, Android 12+ Accessibility bubble, target SDK 36) using the device's on-device speech recognizer with zero `INTERNET` permission. Tested on-device.
+- **Windows (`windows/`):** Early source prototype using local whisper.cpp and FFmpeg. Not yet tested on a Windows host.
 
-These are source prototypes. Native builds and device testing remain pending. See each platform's README.
+See each platform's README for setup and limitations.

@@ -18,3 +18,9 @@ learned*.json
 platforms/android/.gradle/
 platforms/android/**/build/
 platforms/android/local.properties
+
+# Android release signing material (never commit)
+*.jks
+*.keystore
+keystore.properties
+keystore.env

@@ -34,7 +34,7 @@ class FocusGuardTests(unittest.TestCase):
     def test_successful_paste_restores_previous_clipboard(self):
         restore = MagicMock(return_value=True)
         with patch.dict(self.g, {"copy_to_clipboard": lambda _: True,
-                                 "read_clipboard_text": lambda: "old clipboard",
+                                 "read_clipboard_text": MagicMock(side_effect=["old clipboard", "new dictation"]),
                                  "active_window_identity": lambda: "original",
                                  "restore_clipboard": restore,
                                  "log": MagicMock()}), \

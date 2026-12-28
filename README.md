@@ -23,6 +23,8 @@ The scripts target Linux. No distro has been tested end to end in this project. 
 5. Open Mitthu from the app grid. Configure the engine and preview. Live preview has a separate language setting: explicit Hindi/Hinglish or English is much faster than auto-detect; choose Off if local preview competes with final transcription on slower machines. For cloud mode, enter your own provider credentials in Settings or set the provider environment variables in the service environment. The settings UI stores credentials locally in `~/.config/mitthu/providers.env`. Restrict access to your user.
 6. Reload and start the desired services.
 
+To remove Mitthu later without deleting `~/.config/mitthu` or local models/history, run `./uninstall.sh` (pass `--no-stop` if systemd is not active).
+
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now mitthu-pill mitthu-key mitthu-tray mitthu-focusd
@@ -34,9 +36,24 @@ systemctl --user enable --now mitthu-rode
 
 Right Ctrl requires read access to keyboard input devices. Membership in the input group can grant access to **all** keystrokes. Review your distribution's device permissions before granting access. The hotkey listener reads events to detect the trigger. Optional learning also reads mapped keystrokes after a dictation session to infer corrections. Learning is off by default. The listener cannot reliably identify password fields. Leave learning off for sensitive work.
 
+## Waiting, cancellation and voice edits
+
+- Tap Right Ctrl to start, then again to stop. While waiting for recognition, tap it again to start local Whisper immediately. A cloud request already in progress can still finish first.
+- Press Esc during recording or processing to cancel. This requires the updated keyboard service. Esc also reaches the focused app. Once a paste shortcut has been sent, cancellation cannot undo it.
+- Voice commands are optional in Settings. A command with its own text can insert a new result. A rewrite of the last dictation opens a review window with Copy and Cancel (requires Zenity). Select the original yourself before pasting. Use the editor’s Undo command for reversals.
+- Persistent dictation history and transcript storage are off by default. Enabling them stores data in the Mitthu folder under the XDG data directory. Temporary recovery text is separate.
+
+## Script and private history
+
+Choose Hinglish for Roman output on both devices. In Auto, **Write Hindi in Roman letters in Auto** changes only the writing system. The laptop starts with it on and the phone starts with it off to preserve existing behavior. The shared conversion rules apply to Hindi text before optional custom styles, vocabulary and cloud editing. An explicit MITTHU_DEVA2ROMAN override can change laptop output.
+
+Counting and saving are independent. Both default off. **History & stats** shows up to 50 recent saved texts. Existing entries remain when you switch saving off. Clear them separately with the confirmation button. Files are owner-only, not encrypted. Failed laptop insertions can leave temporary recovery text and a clipboard copy. Voice editing and auto-learning use temporary session text. Use Settings → Status to clear recent text separately.
+
 ## Cloud and local data
 
-Cloud mode tries Groq, Cloudflare, Gemini, then local Whisper when configured. Audio and prompt hints can go to the selected cloud provider. Groq preview can send audio during recording if enabled. Optional polish sends text and vocabulary hints to Groq. Choose offline mode and local preview to keep recognition and polish local. Check your provider's data terms before using sensitive material.
+See [PRIVACY.md](PRIVACY.md) for the full privacy summary for both Linux and Android (zero `INTERNET` permission).
+
+Cloud mode tries configured providers in order (Groq, Cloudflare, Gemini). For clips up to 10 seconds, local Whisper starts alongside pending cloud recognition after about 0.8 seconds. The first usable response wins. This can use extra CPU and skip optional polish. Longer recordings fall back locally after cloud failures unless you request local recognition earlier. Audio and prompt hints can go to the selected cloud provider. Groq preview can send audio during recording if enabled. Optional polish sends text and vocabulary hints to Groq. Choose offline mode and local preview to keep recognition and polish local. Check your provider's data terms before using sensitive material.
 
 Settings, vocabulary and credentials live under `$XDG_CONFIG_HOME/mitthu` (normally `~/.config/mitthu`). Runtime audio, logs, sockets and recent text are stored under `$XDG_RUNTIME_DIR/mitthu`. Temporary audio is cleaned up on normal exit. Logs may contain operational details; `focus.log` records window titles for debugging and is mode 600. Text logging is off by default. Learning history can contain transcript tails when enabled. Clear runtime logs, focus titles and recent text from Settings → Status → Clear logs & recent text. No user data or models are included in this repository.
 
