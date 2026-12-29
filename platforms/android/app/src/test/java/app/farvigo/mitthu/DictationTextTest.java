@@ -4,6 +4,14 @@ import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 
 public class DictationTextTest {
+    @Test public void linuxCleanup() {
+        assertEquals("Hello world", DictationText.polish("[music] Hello (inaudible) world"));
+        assertEquals("I want to go now.", DictationText.polish("Um, I want to go now, mmm."));
+        assertEquals("summer plan hai", DictationText.polish("summer plan hai summer plan hai"));
+        assertEquals("call and check", DictationText.polish("call and. check"));
+        assertEquals("but, wait", DictationText.polish("but, wait"));
+        assertEquals("calculateTotal(items) [0] $1,234.56", DictationText.polish("calculateTotal(items) [0] $1,234.56"));
+    }
     @Test public void handlesNull() {
         assertEquals("", DictationText.polish(null));
     }

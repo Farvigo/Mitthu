@@ -366,7 +366,9 @@ public class MitthuBubbleService extends AccessibilityService {
         int session = ++token;
         try {
             speech = SpeechRecognizer.createOnDeviceSpeechRecognizer(this);
+            final long started = android.os.SystemClock.elapsedRealtime();
             speech.setRecognitionListener(new RecognitionListener() {
+                long firstPreview = -1;
                 boolean current() { return session == token; }
                 public void onReadyForSpeech(Bundle b) {}
                 public void onBeginningOfSpeech() {}
@@ -381,7 +383,10 @@ public class MitthuBubbleService extends AccessibilityService {
                     }
                     ArrayList<String> partial = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (partial != null && !partial.isEmpty())
-                        liveLabel.setText(formatResult(partial.get(0)));
+                        {
+                            if (firstPreview < 0) firstPreview = android.os.SystemClock.elapsedRealtime() - started;
+                            liveLabel.setText(formatResult(partial.get(0)));
+                        }
                 }
                 public void onEvent(int i, Bundle b) {}
                 public void onEndOfSpeech() {
@@ -406,6 +411,9 @@ public class MitthuBubbleService extends AccessibilityService {
                         fail("No speech detected. Tap retry and speak after the mic starts."); return;
                     }
                     pendingText = formatResult(matches.get(0));
+                    if (!pendingText.isEmpty() && preferences.getBoolean("timing", false))
+                        preferences.edit().putLong("last_ms", android.os.SystemClock.elapsedRealtime() - started)
+                            .putLong("partial_ms", firstPreview).apply();
                     expiresAt = android.os.SystemClock.elapsedRealtime() + 90000;
                     if (pendingText.isEmpty()) {
                         fail("No speech detected. Tap retry and speak after the mic starts."); return;
@@ -420,6 +428,8 @@ public class MitthuBubbleService extends AccessibilityService {
             SpeechMode.configureIntent(intent, mode, Build.VERSION.SDK_INT, Locale.getDefault().getLanguage());
             recording = true;
             render();
+            if (preferences.getBoolean("long_pause", false))
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000);
             speech.startListening(intent);
         } catch (RuntimeException ex) {
             fail("Speech recognition unavailable. Check microphone access and language downloads.");
@@ -457,7 +467,9 @@ public class MitthuBubbleService extends AccessibilityService {
     }
 
     private String formatResult(String text) {
-        return SpeechMode.format(text, activeMode, autoRoman);
+        SharedPreferences prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        return OfflineWriting.format(SpeechMode.format(text, activeMode, autoRoman),
+            prefs.getString("style","Default"), prefs.getBoolean("commands",false), prefs.getString("rules",""));
     }
 
     private boolean freshDraft() {

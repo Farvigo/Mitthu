@@ -1,6 +1,6 @@
 # Mitthu Voice Bubble for Android
 
-Android 12+ accessibility bubble (v0.10.0, target SDK 36). Tap the parrot beside a focused text field, speak, then tap ✓. Tap × to cancel. Drag the bubble vertically to reposition it; the position is remembered. No keyboard switching is required.
+Android 12+ accessibility bubble (v0.11.0-beta, target SDK 36). Tap the parrot beside a focused text field, speak, then tap ✓. Tap × to cancel. Drag the bubble vertically to reposition it; the position is remembered. No keyboard switching is required.
 
 ## Setup
 
@@ -31,3 +31,11 @@ cd platforms/android
 ```
 
 The APK is under `app/build/outputs/apk/debug/app-debug.apk`. Debug builds use the local Android debug keystore. Signed release APKs are built with `assembleRelease` when signing credentials are configured, and published on [Releases](https://github.com/Farvigo/Mitthu/releases).
+
+## Offline writing
+
+Choose a style in Mitthu settings or leave Default selected. Enable spoken commands to try “command bullets tea, coffee, water” or “command formal please send the report”. Commands apply to the new dictation only. Review the preview before inserting. Formatting uses local rules, which can misinterpret intentional repetition.
+
+In **Dictionary and shortcuts**, enter one rule per line, such as `my signature => Best wishes`. Rules run in order. Avoid storing sensitive information.
+
+**Allow longer pauses** requests two seconds of silence before recognition stops. Some devices ignore this preference. Optional timing measures the first preview and total recognition time including speech. Reopen settings to see the last measurement.

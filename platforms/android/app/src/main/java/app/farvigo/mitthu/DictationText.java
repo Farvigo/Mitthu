@@ -10,11 +10,21 @@ final class DictationText {
 
     static String polish(String text) {
         if (text == null) return "";
+        text = text.replace("\uFFFD", "").replaceAll(
+            "(?iu)(?:\\[(?:music|noise|silence|inaudible|applause|laughter)\\]|(?<!\\S)\\((?:music|noise|silence|inaudible|applause|laughter)\\))", " ");
+        text = text.replaceAll("\\s+", " ").trim();
+        // Bound phrase size because partial results also run on the UI thread.
+        for (int i = 0; i < 4; i++) {
+            String next = text.replaceAll("(?iu)(?<!\\S)([\\p{L}\\p{M}]+(?: [\\p{L}\\p{M}]+){1,5})(?: \\1)+(?=[ .?!,]|$)", "$1");
+            if (next.equals(text)) break;
+            text = next;
+        }
         text = FILLERS.matcher(text).replaceAll(" ");
         // Preserve ordinary double repetition, such as emphasis.
         text = STUTTER.matcher(text).replaceAll("$1");
         text = text.replaceAll("\\s+([,.;!?।])", "$1").replaceAll("([,;])\\s*[,;]+", "$1");
         text = text.replaceAll("^[,.;:!?…\\s]+", "").replaceAll("[,;]\\s*$", ".");
+        text = text.replaceAll("(?i)\\b(and|but|or|because|so|to)[.,]\\s+(?=[a-z])(?!(?:no|wait|actually|instead)\\b)", "$1 ");
         return text.replaceAll("\\s+", " ").trim();
     }
 

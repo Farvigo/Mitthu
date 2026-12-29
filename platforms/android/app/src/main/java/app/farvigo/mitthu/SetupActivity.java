@@ -148,6 +148,34 @@ public class SetupActivity extends Activity {
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
             page.addView(text("On-device speech recognition is unavailable on this phone.", 14, BubbleStyle.MINT));
         button("Try a sample without the mic", this::practice);
+        page.addView(text("Offline writing", 20, BubbleStyle.MINT));
+        Button styleButton = button("Style · " + prefs().getString("style","Default"), () -> {});
+        styleButton.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Writing style")
+            .setItems(OfflineWriting.STYLES, (dialog, index) -> {
+                String name = OfflineWriting.STYLES[index];
+                prefs().edit().putString("style", name).apply();
+                styleButton.setText("Style · " + name);
+            }).show());
+        option("Use spoken commands on new text", "commands");
+        page.addView(text("Say “command bullets” followed by your list. Other commands include formal, casual, very casual, excited, email, shorten and fix grammar.", 14, BubbleStyle.PAPER));
+        button("Dictionary and shortcuts", () -> {
+            android.widget.EditText input = new android.widget.EditText(this);
+            input.setMinLines(4);
+            input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});
+            input.setHint("my signature => Best wishes");
+            input.setText(prefs().getString("rules", ""));
+            new AlertDialog.Builder(this).setTitle("One replacement per line")
+                .setMessage("Use phrase => replacement. Saved locally. Avoid sensitive information.")
+                .setView(input).setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (dlg, which) -> prefs().edit().putString("rules", input.getText().toString()).apply()).show();
+        });
+        page.addView(text("Recognition", 20, BubbleStyle.MINT));
+        option("Allow longer pauses while speaking", "long_pause");
+        page.addView(text("Requests 2 seconds of silence before stopping. Some phone recognizers ignore this setting.", 14, BubbleStyle.PAPER));
+        option("Measure recognition time on this phone", "timing");
+        if (prefs().getBoolean("timing", false) && prefs().contains("last_ms"))
+            page.addView(text("Last start to result: " + prefs().getLong("last_ms", 0) + " ms including speech. First preview: " +
+                (prefs().getLong("partial_ms", -1) < 0 ? "unavailable" : prefs().getLong("partial_ms", 0) + " ms"), 14, BubbleStyle.PAPER));
         page.addView(text("Private history", 20, BubbleStyle.MINT));
         page.addView(text("Optional, on this phone only. Only successful insertions count. No audio is saved. Turning a switch off keeps older entries until you clear them.", 14, BubbleStyle.PAPER));
         option("Count dictations and words", LocalHistory.COUNTS);
@@ -173,7 +201,11 @@ public class SetupActivity extends Activity {
         check.setTextColor(BubbleStyle.WHITE);
         check.setButtonTintList(android.content.res.ColorStateList.valueOf(BubbleStyle.MINT));
         check.setChecked(prefs().getBoolean(key, false));
-        check.setOnCheckedChangeListener((v, on) -> prefs().edit().putBoolean(key, on).apply());
+        check.setOnCheckedChangeListener((v, on) -> {
+            android.content.SharedPreferences.Editor change = prefs().edit().putBoolean(key, on);
+            if ("timing".equals(key) && !on) change.remove("last_ms").remove("partial_ms");
+            change.apply();
+        });
         page.addView(check);
         return check;
     }

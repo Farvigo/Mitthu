@@ -11,6 +11,7 @@ Mitthu is designed to keep your voice and text on your own device by default. It
 - **Speech recognition:** Uses Android's on-device `SpeechRecognizer` when available. Offline language packs are downloaded directly by Android itself when you request them.
 - **Backups:** Android cloud backup is disabled (`android:allowBackup="false"`).
 - **Clipboard:** Inserting dictated text uses the system clipboard and replaces its current contents. On Android 13+, Mitthu marks clipboard items with the `IS_SENSITIVE` flag when copying/pasting. If insertion fails or the field changes, the draft stays in memory only for up to 90 seconds from recognition.
+- **Writing and timing** Local dictionary entries persist in private settings until edited or cleared. Optional recognition timing stores only the latest preview and result durations. Turning timing off clears those measurements.
 - **History & counts:** Both default **off**. When enabled, counts and up to 50 recent inserted texts are stored in app-private storage (not encrypted beyond Android's app sandbox). Turning saving off leaves previously saved entries until you clear them from **Clear history and counts**.
 - **No audio retention:** Audio is not recorded to files or stored after recognition.
 
