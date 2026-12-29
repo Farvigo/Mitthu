@@ -24,6 +24,7 @@ import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mitthu_features as features  # noqa: E402
+from dictate_metrics import metrics  # noqa: E402
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "mitthu")
@@ -426,13 +427,17 @@ def groq_transcribe(wav_bytes, api_key, prompt, lang="auto", model=None, timeout
             "User-Agent": "curl/8.5.0",
         },
     )
+    audio_secs = len(wav_bytes) / BYTES_PER_SEC
+    t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             rem = _parse_int_header(resp.headers, "x-ratelimit-remaining-requests")
             reset_secs = _parse_reset_secs(resp.headers.get("x-ratelimit-reset-requests"))
             save_quota_update(model, remaining=rem, reset_secs=reset_secs, success=resp.status == 200)
             if resp.status == 200:
-                return resp.read().decode("utf-8", errors="replace").strip()
+                text = resp.read().decode("utf-8", errors="replace").strip()
+                metrics.record_stt("groq", model, time.monotonic() - t0, True, audio_secs=audio_secs)
+                return text
             raise RuntimeError(f"http {resp.status}")
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
@@ -441,6 +446,10 @@ def groq_transcribe(wav_bytes, api_key, prompt, lang="auto", model=None, timeout
             reset_secs = _parse_reset_secs(exc.headers.get("x-ratelimit-reset-requests"))
             cd = max(65, retry_after or reset_secs or 65)
             save_quota_update(model, remaining=rem, cooldown_secs=cd, reset_secs=reset_secs)
+        metrics.record_stt("groq", model, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=f"http_{exc.code}")
+        raise
+    except Exception as exc:
+        metrics.record_stt("groq", model, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=type(exc).__name__)
         raise
 
 
@@ -470,20 +479,32 @@ def cloudflare_transcribe(wav_bytes, account_id, api_token, prompt, lang="auto",
     }
     if lang and lang != "auto":
         payload["language"] = lang
+    audio_secs = len(wav_bytes) / BYTES_PER_SEC
+    t0 = time.monotonic()
     try:
-        return _cf_request(url, payload, api_token, timeout)
+        result = _cf_request(url, payload, api_token, timeout)
+        metrics.record_stt("cloudflare", CF_STT_MODEL, time.monotonic() - t0, True, audio_secs=audio_secs)
+        return result
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             save_quota_update("cf:whisper", cooldown_secs=65)
+            metrics.record_stt("cloudflare", CF_STT_MODEL, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=f"http_{exc.code}")
             raise
         if exc.code == 400 and "initial_prompt" in payload:
             payload.pop("initial_prompt", None)
             try:
-                return _cf_request(url, payload, api_token, timeout)
+                result = _cf_request(url, payload, api_token, timeout)
+                metrics.record_stt("cloudflare", CF_STT_MODEL, time.monotonic() - t0, True, audio_secs=audio_secs)
+                return result
             except urllib.error.HTTPError as exc2:
                 if exc2.code == 429:
                     save_quota_update("cf:whisper", cooldown_secs=65)
+                metrics.record_stt("cloudflare", CF_STT_MODEL, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=f"http_{exc2.code}")
                 raise
+        metrics.record_stt("cloudflare", CF_STT_MODEL, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=f"http_{exc.code}")
+        raise
+    except Exception as exc:
+        metrics.record_stt("cloudflare", CF_STT_MODEL, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=type(exc).__name__)
         raise
 
 
@@ -526,18 +547,27 @@ def gemini_transcribe(wav_bytes, api_key, words, model=None, timeout=15.0):
             "User-Agent": "curl/8.5.0",
         },
     )
+    audio_secs = len(wav_bytes) / BYTES_PER_SEC
+    t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        cands = data.get("candidates") or []
+        if not cands:
+            metrics.record_stt("gemini", model, time.monotonic() - t0, True, audio_secs=audio_secs)
+            return ""
+        parts = ((cands[0].get("content") or {}).get("parts")) or []
+        result = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        metrics.record_stt("gemini", model, time.monotonic() - t0, True, audio_secs=audio_secs)
+        return result
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             save_quota_update(f"gemini:{model}", cooldown_secs=65)
+        metrics.record_stt("gemini", model, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=f"http_{exc.code}")
         raise
-    cands = data.get("candidates") or []
-    if not cands:
-        return ""
-    parts = ((cands[0].get("content") or {}).get("parts")) or []
-    return "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+    except Exception as exc:
+        metrics.record_stt("gemini", model, time.monotonic() - t0, False, audio_secs=audio_secs, error_type=type(exc).__name__)
+        raise
 
 
 def whisper_server_transcribe(wav_bytes, prompt, lang="auto", timeout=30.0, log_call=True):
@@ -563,19 +593,24 @@ def whisper_server_transcribe(wav_bytes, prompt, lang="auto", timeout=30.0, log_
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace").replace("\ufffd", "").strip()
     try:
-        data = json.loads(raw)
-        text = str(data.get("text", "")).strip()
-    except ValueError:
-        text = raw
-    if log_call:
-        log(f"engine=whisper-server dt={time.monotonic()-t0:.2f}s")
-    return text
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").replace("\ufffd", "").strip()
+        try:
+            data = json.loads(raw)
+            text = str(data.get("text", "")).strip()
+        except ValueError:
+            text = raw
+        if log_call:
+            log(f"engine=whisper-server dt={time.monotonic()-t0:.2f}s")
+        metrics.record_stt("whisper-server", "local", time.monotonic() - t0, True, audio_secs=secs)
+        return text
+    except Exception as exc:
+        metrics.record_stt("whisper-server", "local", time.monotonic() - t0, False, audio_secs=secs, error_type=type(exc).__name__)
+        raise
 
 
-def local_transcribe(wav_path, prompt, lang="auto", timeout=45.0):
+def local_transcribe_cmd(wav_path, prompt, lang="auto"):
     model = MODEL_SMALL if os.path.isfile(MODEL_SMALL) else MODEL_BASE
     size = os.path.getsize(wav_path) if os.path.isfile(wav_path) else 0
     secs = size // BYTES_PER_SEC + 2
@@ -591,24 +626,43 @@ def local_transcribe(wav_path, prompt, lang="auto", timeout=45.0):
         "-mc", "0",
         "--prompt", prompt,
     ]
-    with open(LOG_PATH, "a", encoding="utf-8") as lf:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf) as proc:
-            end = time.monotonic() + timeout
-            while True:
-                if cancel_event.is_set() or time.monotonic() >= end:
-                    proc.kill()
-                    proc.communicate()
-                    return ""
-                try:
-                    raw_out, _ = proc.communicate(timeout=0.1)
-                    if proc.returncode:
+    # Opt-in VAD trimming only; never enables auto-termination or downloads.
+    vad_model = os.environ.get("DICTATE_VAD_MODEL", "")
+    if vad_model and os.path.isfile(vad_model):
+        cmd += ["--vad", "-vm", vad_model]
+    return cmd
+
+
+def local_transcribe(wav_path, prompt, lang="auto", timeout=45.0):
+    cmd = local_transcribe_cmd(wav_path, prompt, lang)
+    size = os.path.getsize(wav_path) if os.path.isfile(wav_path) else 0
+    secs = size // BYTES_PER_SEC + 2
+    t0 = time.monotonic()
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as lf:
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf) as proc:
+                end = time.monotonic() + timeout
+                while True:
+                    if cancel_event.is_set() or time.monotonic() >= end:
+                        proc.kill()
+                        proc.communicate()
+                        metrics.record_stt("whisper-cli", os.path.basename(model), time.monotonic() - t0, False, audio_secs=secs, error_type="cancelled_or_timeout")
                         return ""
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-    out = raw_out.decode("utf-8", errors="replace").replace("\ufffd", "").strip()
-    log(f"engine=local model={os.path.basename(model)}")
-    return out
+                    try:
+                        raw_out, _ = proc.communicate(timeout=0.1)
+                        if proc.returncode:
+                            metrics.record_stt("whisper-cli", os.path.basename(model), time.monotonic() - t0, False, audio_secs=secs, error_type="nonzero_exit")
+                            return ""
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+        out = raw_out.decode("utf-8", errors="replace").replace("\ufffd", "").strip()
+        log(f"engine=local model={os.path.basename(model)}")
+        metrics.record_stt("whisper-cli", os.path.basename(model), time.monotonic() - t0, True, audio_secs=secs)
+        return out
+    except Exception as exc:
+        metrics.record_stt("whisper-cli", os.path.basename(model), time.monotonic() - t0, False, audio_secs=secs, error_type=type(exc).__name__)
+        raise
 
 
 def has_non_latin(text):
@@ -623,7 +677,9 @@ def has_non_latin(text):
 def clean_whisper_text(text):
     t = text.replace("\ufffd", "").replace("\n", " ")
     t = re.sub(r"\[[^\]]*\]", "", t)
-    t = re.sub(r"\([^)]*\)", "", t)
+    # Remove parenthetical Whisper artifacts only when preceded by whitespace,
+    # so code/technical parentheses like calculateTotal(items) are preserved.
+    t = re.sub(r"\s\([^)]*\)", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     # Deduplicate consecutive repeated phrases/words (Whisper loop artifact)
     for _ in range(4):
@@ -677,11 +733,11 @@ def polish_local(text):
         return text
     # Match complete filler tokens only, preserving words containing them.
     text = re.sub(r"(?<![\w])(?:um+|uh+|erm+|mmm+|hmm+)(?![\w])(?:[,.!?…]+)?", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+([,.;!?])", r"\1", text)
+    text = re.sub(r"\s+([,;!?])", r"\1", text)
     text = re.sub(r"([,;])\s*[,;]+", r"\1", text)
     text = re.sub(r"^[,.;:!?…\s]+", "", text)
     # A pause after a linking word often splits one clause.
-    text = re.sub(r"\b(and|but|or|because|so|to)[.,]\s+(?=[a-z])",
+    text = re.sub(r"\b(and|but|or|because|so|to)[.,]\s+(?=[a-z])(?!(?:no|wait|actually|instead)\b)",
                   r"\1 ", text, flags=re.IGNORECASE)
     text = re.sub(r"[,;]\s*$", ".", text)
     return re.sub(r"\s+", " ", text).strip()
@@ -691,6 +747,7 @@ def postprocess_basic(raw, repls):
     t = clean_whisper_text(raw)
     t = run_deva2roman(t)
     t = apply_replacements(t, repls)
+    t = polish_local(t)
     return t.strip()
 
 
@@ -728,6 +785,7 @@ def smart_polish(text, api_key, words, model=None, timeout=4.5):
         return text
     non_latin = has_non_latin(text)
     if not api_key or (len(text.split()) < 4 and not non_latin):
+        metrics.record_polish(0.0, False, model=model, error_type="skipped_no_key_or_short")
         return text
     model = model or os.environ.get("DICTATE_POLISH_MODEL", "openai/gpt-oss-20b")
     vocab_hint = f"\nKnown vocabulary spellings (always preserve exact spelling/casing): {', '.join(words[-60:])}" if words else ""
@@ -781,6 +839,7 @@ def smart_polish(text, api_key, words, model=None, timeout=4.5):
         out = out.strip("\"'") if (out.startswith('"') and out.endswith('"')) else out
         # Guard rails against empty, chatty, or runaway rewrites
         if not out:
+            metrics.record_polish(time.monotonic() - t0, False, model=model, error_type="empty_output")
             return text
         if non_latin:
             too_long = len(out) > len(text) * 2.5 + 24
@@ -790,16 +849,20 @@ def smart_polish(text, api_key, words, model=None, timeout=4.5):
             too_short = len(out) < len(text) * 0.4
         if too_long or too_short:
             log(f"polish skipped (len {len(text)}->{len(out)})")
+            metrics.record_polish(time.monotonic() - t0, False, model=model, error_type="length_guardrail")
             return text
         low = out.lower()
         for bad in ("here is the cleaned", "cleaned text:", "sure,", "i cannot", "as an ai"):
             if low.startswith(bad):
                 log("polish skipped (meta prefix)")
+                metrics.record_polish(time.monotonic() - t0, False, model=model, error_type="meta_prefix")
                 return text
         log(f"polish=ok model={model} dt={time.monotonic()-t0:.2f}s")
+        metrics.record_polish(time.monotonic() - t0, True, model=model)
         return out
     except Exception as exc:
         log(f"polish skipped ({type(exc).__name__})")
+        metrics.record_polish(time.monotonic() - t0, False, model=model, error_type=type(exc).__name__)
         return text
 
 
@@ -845,15 +908,19 @@ def rewrite_with_groq(text, instruction, api_key, model=None, timeout=6.0):
         if out.startswith('"') and out.endswith('"'):
             out = out[1:-1].strip()
         if not out or len(out) > max(160, len(text) * 4 + 80):
+            metrics.record_polish(time.monotonic() - t0, False, model=model, error_type="length_or_empty")
             return None
         low = out.lower()
         for bad in ("here is the ", "edited text:", "sure,", "i cannot", "as an ai"):
             if low.startswith(bad):
+                metrics.record_polish(time.monotonic() - t0, False, model=model, error_type="meta_prefix")
                 return None
         log(f"command=ok model={model} dt={time.monotonic()-t0:.2f}s")
+        metrics.record_polish(time.monotonic() - t0, True, model=model)
         return out
     except Exception as exc:
         log(f"command failed ({type(exc).__name__})")
+        metrics.record_polish(time.monotonic() - t0, False, model=model, error_type=type(exc).__name__)
         return None
 
 
@@ -1417,6 +1484,8 @@ def run_session():
     except (TypeError, ValueError):
         max_secs = 300
     max_secs = max(15, min(MAX_RECORD_SECS_HARD, max_secs))
+    metrics.start_session(session_id, engine_pref, lang, max_secs)
+    metrics.record_cpu_ram("session_start")
     provider_env = load_provider_env()
     api_key = load_groq_key() if allow_cloud else ""
     cf_account_id = provider_env.get("CF_ACCOUNT_ID", "") if allow_cloud else ""
@@ -1717,6 +1786,7 @@ def run_session():
         log(f"cancelled sid={session_id}")
         if pill_ok:
             send_pill({"cmd": "hide", "sid": session_id})
+        metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, False)
         return 0
 
     pill_finished = False
@@ -1781,6 +1851,8 @@ def run_session():
                             log(f"groq {model_used} failed ({type(exc).__name__})")
                     if not stt_ok:
                         log("groq unavailable, trying fallback providers")
+                        if cf_account_id and cf_token:
+                            metrics.record_fallback("groq", "cloudflare")
 
             # Stage 2: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo)
             if not stt_ok and not finished.is_set() and not cancel_event.is_set() and cf_account_id and cf_token and not is_in_cooldown("cf:whisper"):
@@ -1808,6 +1880,8 @@ def run_session():
                 elif cloud_left() < 3.0:
                     log("cloud deadline reached before gemini")
                 else:
+                    if cf_account_id and cf_token:
+                        metrics.record_fallback("cloudflare", "gemini")
                     try:
                         t0 = time.monotonic()
                         raw_text = gemini_transcribe(
@@ -1837,12 +1911,17 @@ def run_session():
         raw_text, winner = first_transcript(
             cloud_stt if online else None, local_stt, delay, show_local
         )
+        if online and winner == "local":
+            metrics.record_fallback("cloud", "whisper-server")
         stt_ok = bool(raw_text)
         if cancel_event.is_set():
+            metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, False)
             return 0
 
         # Stage 5: Safety-net local whisper-cli
         if not stt_ok:
+            if online:
+                metrics.record_fallback("cloud", "whisper-cli")
             try:
                 raw_text = local_transcribe(
                     wav_path, prompt, lang=speech_lang, timeout=min(180.0, local_timeout + 30.0)
@@ -1862,7 +1941,7 @@ def run_session():
         text = postprocess_basic(raw_text, repls)
         # Parse commands before polish can turn them into ordinary dictation.
         command, remainder = features.parse_command(text) if command_mode and text else (None, "")
-        if text and not command and not local_requested.is_set() and allow_cloud and api_key and winner == "cloud":
+        if text and not command and not local_requested.is_set() and allow_cloud and api_key:
             budget = min(1.0, 2.6 - (time.monotonic() - stopped_at)) if short_clip else 4.5
             polished = bounded_polish(text, api_key, words, budget)
             text = apply_replacements(polished, repls).strip()
@@ -1882,6 +1961,7 @@ def run_session():
 
             plan = resolve_voice_command(command, remainder, session, ai_rewriter)
             if cancel_event.is_set():
+                metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, False)
                 return 0
             if plan.get("action") == "error":
                 msg = plan.get("message", "Command failed")
@@ -1898,6 +1978,7 @@ def run_session():
                     pill_finished = True
                 else:
                     notify_fallback("Mitthu", msg, ms=2400)
+                metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, False)
                 return 0
             text = apply_replacements(plan.get("text", ""), repls).strip()
             if plan["action"] == "review":
@@ -1907,6 +1988,7 @@ def run_session():
                     pill_finished = True
                 if review_rewrite(text):
                     notify_fallback("Mitthu", "Rewrite copied. Select the original and paste.")
+                metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, True)
                 return 0
         else:
             text = features.process_dictation(
@@ -1919,6 +2001,7 @@ def run_session():
             )
 
         if cancel_event.is_set():
+            metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, False)
             return 0
         if log_text_enabled():
             log(f"text: {text}")
@@ -1938,10 +2021,13 @@ def run_session():
                 pill_finished = True
             else:
                 notify_fallback("Mitthu", "Nothing heard")
+            metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, False)
             return 0
 
         set_phase("typing")
         typed_ok = type_text(text, target_identity, stopped_at)
+        metrics.record_total_stop_to_paste(time.monotonic() - stopped_at, typed_ok)
+        metrics.record_cpu_ram("session_end")
         set_phase("done")
         if cancel_event.is_set() and not typed_ok:
             return 0

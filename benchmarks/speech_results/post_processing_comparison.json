@@ -1,0 +1,22 @@
+{
+  "en|en_base_en": {
+    "n_valid": 7,
+    "raw_wer": 0.7775,
+    "post_wer": 0.7775
+  },
+  "en|en_small_q5": {
+    "n_valid": 11,
+    "raw_wer": 0.9921,
+    "post_wer": 0.8033
+  },
+  "hi|hi_base_q5": {
+    "n_valid": 30,
+    "raw_wer": 1.0466,
+    "post_wer": 1.0532
+  },
+  "hi|hi_small_q5": {
+    "n_valid": 30,
+    "raw_wer": 0.8035,
+    "post_wer": 1.0104
+  }
+}

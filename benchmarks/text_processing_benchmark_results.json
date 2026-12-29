@@ -1,0 +1,21 @@
+{
+  "total_examples": 100,
+  "original_accuracy_pct": 81.0,
+  "modified_accuracy_pct": 89.0,
+  "original_correct": 81,
+  "modified_correct": 89,
+  "original_latency": {
+    "avg_ms": 0.0146,
+    "p95_ms": 0.0182,
+    "min_ms": 0.004,
+    "max_ms": 0.3608
+  },
+  "modified_latency": {
+    "avg_ms": 0.023,
+    "p95_ms": 0.0331,
+    "min_ms": 0.0074,
+    "max_ms": 0.5997
+  },
+  "regressions_new": [],
+  "num_regressions": 0
+}

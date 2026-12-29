@@ -44,7 +44,7 @@ if [[ -d "$bin" ]]; then
   for file in \
     dictate dictate-engine dictate-key dictate-learn dictate-monitor \
     dictate-pill dictate-rode dictate-settings dictate-tray dictate-vocab \
-    dictate_common.py dictate_media.py mitthu-focus.py mitthu-whisper \
+    dictate_common.py dictate_media.py dictate_metrics.py mitthu-focus.py mitthu-whisper \
     mitthu_features.py rode-dictate; do
     rm -f "$bin/$file"
   done
