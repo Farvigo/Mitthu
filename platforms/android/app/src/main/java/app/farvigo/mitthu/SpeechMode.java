@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.speech.RecognizerIntent;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /** Speech language modes and recognizer intent setup. */
@@ -114,6 +115,21 @@ final class SpeechMode {
         if (HINDI.equals(normalized)) return HI;
         String lang = deviceLanguage == null ? "" : deviceLanguage.toLowerCase(Locale.ROOT);
         return "hi".equals(lang) ? HI : EN;
+    }
+
+    /**
+     * Configure an on-device recognition intent, with optional vocabulary hint
+     * words (API 33+ biasing).
+     */
+    @SuppressWarnings("InlinedApi")
+    static void configureIntent(Intent intent, String mode, int sdk, String deviceLanguage,
+                                List<String> biasWords) {
+        configureIntent(intent, mode, sdk, deviceLanguage);
+        if (sdk >= 33 && biasWords != null && !biasWords.isEmpty()) {
+            int from = Math.max(0, biasWords.size() - 80);
+            intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS,
+                new ArrayList<>(biasWords.subList(from, biasWords.size())));
+        }
     }
 
     /**

@@ -201,11 +201,13 @@ def _extract_candidates(session_text):
     return cands
 
 
-def detect_and_learn(session_text, backspaces, typed_text, monitor=None, conf_dir=None, notify=True):
+def detect_and_learn(session_text, backspaces, typed_text, monitor=None, conf_dir=None, notify=True, bulk=False):
     """Learn a safe vocabulary word from a self-correction at the END of the dictated text.
 
-    Safety rules: tail-only candidates, matching backspace count, no case-only edits,
-    no stopwords/short fragments, score >= 0.72, and vocabulary-only (never a global rule).
+    Safety rules: tail-only candidates, matching backspace count (skipped for
+    Ctrl+Backspace word deletes when bulk=True), no stopwords/short fragments,
+    score >= 0.72; a capitals-only retype learns the word's exact capitalisation.
+    Vocabulary-only: never creates a global replacement rule.
     """
     right = re.sub(r"^[\s.,!?;:\"'()]+|[\s.,!?;:\"'()]+$", "", typed_text or "").strip()
     if len(right) < 3 or len(right) > 40:
@@ -235,13 +237,21 @@ def detect_and_learn(session_text, backspaces, typed_text, monitor=None, conf_di
 
     best = None  # (score, wrong)
     for cand, span in candidates:
-        if cand == right or cand.lower() == right.lower():
-            continue  # case-only edits are not safe to auto-learn
+        if cand == right:
+            continue  # already correct
         if len(cand) < 3 or len(cand) > 40:
             continue
         if cand.lower() in STOPWORDS:
             continue
-        if abs(backspaces - len(cand)) > 2:
+        if not bulk and abs(backspaces - len(cand)) > 2:
+            continue
+        if cand.lower() == right.lower():
+            # Case-only retype: learn the word if the new form has capitals.
+            if not any(ch.isupper() for ch in right):
+                continue
+            score = 0.9
+            if best is None or score > best[0]:
+                best = (score, cand)
             continue
         c_norm = _norm(cand)
         if not c_norm or c_norm == r_norm:
@@ -373,7 +383,8 @@ def main(argv=None):
                 mon = json.loads(args[4])
             except Exception:
                 mon = None
-        res = detect_and_learn(session_text, backspaces, typed_text, monitor=mon)
+        bulk = len(args) >= 6 and args[5].strip().lower() in ("1", "true", "yes")
+        res = detect_and_learn(session_text, backspaces, typed_text, monitor=mon, bulk=bulk)
         if res:
             print(json.dumps(res, ensure_ascii=False))
         return 0

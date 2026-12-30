@@ -74,12 +74,19 @@ public class MitthuBubbleService extends AccessibilityService {
     private int token;
     private boolean recording, processing;
     private int edgeY;
+    private Vocabulary vocabulary;
+    private AccessibilityNodeInfo learnTarget;
+    private String learnStart;
+    private long learnUntil;
+    private final Runnable learnCheck = this::checkLearning;
+    private final Runnable learnClear = this::endLearning;
     private final Runnable refresh = this::refreshBubble;
 
     @Override protected void onServiceConnected() {
         instance = new java.lang.ref.WeakReference<>(this);
         setConnected(true);
         wm = (WindowManager)getSystemService(WINDOW_SERVICE);
+        vocabulary = new Vocabulary(this);
         edgeY = getSharedPreferences("settings", MODE_PRIVATE).getInt("bubble_edge_y", BubbleStyle.dp(this, 180));
         edgeY = clampEdgeY(edgeY);
         refreshBubble();
@@ -129,9 +136,54 @@ public class MitthuBubbleService extends AccessibilityService {
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Never read event text or field contents.
+        // Never read event text or other fields. Only during the 60 s learning
+        // window after Mitthu's own insertion, note that the same field changed.
         handler.removeCallbacks(refresh);
         handler.postDelayed(refresh, 180);
+        if (learnTarget != null && !recording && pendingText == null
+            && event.getEventType() == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+            && android.os.SystemClock.elapsedRealtime() <= learnUntil) {
+            handler.removeCallbacks(learnCheck);
+            handler.postDelayed(learnCheck, 2500);
+        }
+    }
+
+    private void beginLearning(AccessibilityNodeInfo node) {
+        AccessibilityNodeInfo copy = AccessibilityNodeInfo.obtain(node);
+        // Wait for our own paste to settle before taking the baseline text.
+        handler.postDelayed(() -> {
+            if (copy.refresh() && copy.getText() != null) {
+                learnTarget = copy;
+                learnStart = copy.getText().toString();
+                learnUntil = android.os.SystemClock.elapsedRealtime() + 60000;
+                handler.removeCallbacks(learnClear);
+                handler.postDelayed(learnClear, 61000);
+            }
+        }, 350);
+    }
+
+    private void checkLearning() {
+        if (learnTarget == null || learnStart == null) return;
+        if (android.os.SystemClock.elapsedRealtime() > learnUntil) { endLearning(); return; }
+        if (!learnTarget.refresh()) { endLearning(); return; }
+        CharSequence cs = learnTarget.getText();
+        if (cs == null) { endLearning(); return; }
+        String current = cs.toString();
+        if (current.equals(learnStart)) return;
+        String[] fix = Vocabulary.inferCorrection(learnStart, current);
+        // Keep the window open while the user is still typing a longer correction.
+        if (fix == null) return;
+        String learned = vocabulary == null ? null : vocabulary.learn(fix[0], fix[1]);
+        endLearning();
+        if (learned != null) message("Mitthu learned: " + learned);
+    }
+
+    private void endLearning() {
+        handler.removeCallbacks(learnCheck);
+        handler.removeCallbacks(learnClear);
+        learnTarget = null;
+        learnStart = null;
+        learnUntil = 0;
     }
 
     private void refreshBubble() {
@@ -417,7 +469,8 @@ public class MitthuBubbleService extends AccessibilityService {
                 }
             });
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-            SpeechMode.configureIntent(intent, mode, Build.VERSION.SDK_INT, Locale.getDefault().getLanguage());
+            SpeechMode.configureIntent(intent, mode, Build.VERSION.SDK_INT,
+                Locale.getDefault().getLanguage(), vocabulary == null ? null : vocabulary.words());
             recording = true;
             render();
             speech.startListening(intent);
@@ -457,7 +510,8 @@ public class MitthuBubbleService extends AccessibilityService {
     }
 
     private String formatResult(String text) {
-        return SpeechMode.format(text, activeMode, autoRoman);
+        String out = SpeechMode.format(text, activeMode, autoRoman);
+        return vocabulary == null ? out : Vocabulary.apply(out, vocabulary.words());
     }
 
     private boolean freshDraft() {
@@ -504,6 +558,10 @@ public class MitthuBubbleService extends AccessibilityService {
         if (!pasted) { render(); return; }
         String inserted = pendingText;
         boolean record = !sample;
+        if (record && vocabulary != null
+            && Vocabulary.learningEnabled(getSharedPreferences("settings", MODE_PRIVATE))) {
+            beginLearning(target);
+        }
         cancel(); refreshBubble();
         if (record) {
             SharedPreferences prefs = getSharedPreferences("settings", MODE_PRIVATE);
@@ -564,6 +622,7 @@ public class MitthuBubbleService extends AccessibilityService {
     @Override public void onInterrupt() { cancel(); refreshBubble(); }
     @Override public void onDestroy() {
         if (instance.get() == this) instance.clear();
+        endLearning();
         setConnected(false); handler.removeCallbacksAndMessages(null); cancel(); hide(); super.onDestroy();
     }
 }

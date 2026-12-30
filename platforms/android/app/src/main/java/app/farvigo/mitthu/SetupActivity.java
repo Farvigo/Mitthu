@@ -45,6 +45,7 @@ public class SetupActivity extends Activity {
     private TextView languageHint;
     private CheckBox autoRoman;
     private TextView historySummary;
+    private TextView vocabSummary;
     private SpeechRecognizer downloader;
     private SpeechRecognizer probe;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -148,6 +149,32 @@ public class SetupActivity extends Activity {
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
             page.addView(text("On-device speech recognition is unavailable on this phone.", 14, BubbleStyle.MINT));
         button("Try a sample without the mic", this::practice);
+        page.addView(text("Vocabulary & learning", 20, BubbleStyle.MINT));
+        page.addView(text("Mitthu learns words and capitals from your edits after it inserts text. It looks only at the field it just inserted into, for up to 60 seconds. It saves words, not full field text. Known words also help the speech recognizer on Android 13+.", 14, BubbleStyle.PAPER));
+        CheckBox learn = new CheckBox(this);
+        learn.setText("Learn corrections automatically (vocabulary only)");
+        learn.setTextColor(BubbleStyle.WHITE);
+        learn.setButtonTintList(android.content.res.ColorStateList.valueOf(BubbleStyle.MINT));
+        learn.setChecked(Vocabulary.learningEnabled(prefs()));
+        learn.setOnCheckedChangeListener((v, on) -> prefs().edit()
+            .putBoolean(Vocabulary.AUTO_LEARN, on).apply());
+        page.addView(learn);
+        vocabSummary = text("", 14, BubbleStyle.PAPER);
+        page.addView(vocabSummary);
+        button("Add a word", this::addWordDialog);
+        button("Undo last learned word", () -> {
+            String undone = new Vocabulary(this).undoLast();
+            refreshVocab();
+            if (undone != null) new AlertDialog.Builder(this).setMessage("Removed: " + undone)
+                .setPositiveButton("OK", null).show();
+        });
+        button("Clear vocabulary", () -> new AlertDialog.Builder(this)
+            .setTitle("Clear your vocabulary on this phone?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear", (dialog, which) -> {
+                new Vocabulary(this).clear();
+                refreshVocab();
+            }).show());
         page.addView(text("Private history", 20, BubbleStyle.MINT));
         page.addView(text("Optional, on this phone only. Only successful insertions count. No audio is saved. Turning a switch off keeps older entries until you clear them.", 14, BubbleStyle.PAPER));
         option("Count dictations and words", LocalHistory.COUNTS);
@@ -180,6 +207,30 @@ public class SetupActivity extends Activity {
 
     private void refreshHistory() {
         historySummary.setText(new LocalHistory(this).summary());
+    }
+
+    private void refreshVocab() {
+        if (vocabSummary == null) return;
+        List<String> words = new Vocabulary(this).words();
+        if (words.isEmpty()) {
+            vocabSummary.setText("No saved words yet.");
+            return;
+        }
+        String shown = String.join(", ", words.subList(Math.max(0, words.size() - 8), words.size()));
+        vocabSummary.setText(words.size() + " word" + (words.size() == 1 ? "" : "s")
+            + " on this phone: " + (words.size() > 8 ? "… " : "") + shown);
+    }
+
+    private void addWordDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("Word or name");
+        new AlertDialog.Builder(this).setTitle("Add a word to your vocabulary")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Add", (dialog, which) -> {
+                new Vocabulary(this).add(input.getText().toString());
+                refreshVocab();
+            }).show();
     }
 
     private void showHistory() {
@@ -416,6 +467,7 @@ public class SetupActivity extends Activity {
         super.onResume();
         resumed = true;
         refreshHistory();
+        refreshVocab();
         MitthuBubbleService.connectionListener = connectionChanged;
         refreshStatus();
         refreshLanguageStatus();

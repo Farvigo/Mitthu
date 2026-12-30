@@ -105,18 +105,21 @@ class LearnerState:
         self.ctrl_held = set()
         self.session = None
         self.backspaces = 0
+        self.bulk = False
         self.typed = []
         self.last_event_ts = 0.0
         self.flush_task = None
 
     def reset_burst(self):
         self.backspaces = 0
+        self.bulk = False
         self.typed = []
         self.last_event_ts = 0.0
 
     def _submit_burst(self):
         typed_text = "".join(self.typed).strip()
         bs = self.backspaces
+        bulk = self.bulk
         sess = self.session
         self.reset_burst()
         if not sess or bs <= 0 or len(typed_text) < 2:
@@ -126,7 +129,8 @@ class LearnerState:
         mon_json = json.dumps(sess.get("monitor")) if sess.get("monitor") else ""
         try:
             subprocess.Popen(
-                [VOCAB_BIN, "learn-event", sess["text"], str(bs), typed_text, mon_json],
+                [VOCAB_BIN, "learn-event", sess["text"], str(bs), typed_text, mon_json,
+                 "1" if bulk else "0"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -189,7 +193,12 @@ class LearnerState:
                 else:
                     self.typed.pop()
             else:
-                self.backspaces += 5 if self.ctrl_held else 1
+                if self.ctrl_held:
+                    # Ctrl+Backspace deletes a whole word; the exact length is unknown.
+                    self.backspaces += 1
+                    self.bulk = True
+                else:
+                    self.backspaces += 1
             self.last_event_ts = time.monotonic()
             self._schedule_flush()
             return
