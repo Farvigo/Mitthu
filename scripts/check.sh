@@ -6,7 +6,7 @@ echo "== Python checks =="
 python3 -B -m unittest discover -s tests
 
 echo "== Shell syntax =="
-bash -n src/bin/dictate install.sh uninstall.sh scripts/check.sh
+bash scripts/check-shell.sh
 
 echo "== Android checks =="
 android="$root/platforms/android"

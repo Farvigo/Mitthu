@@ -1,12 +1,29 @@
 # Mitthu
 
-![Mitthu icon](assets/icons/256x256.png)
+**Dictate in Hindi, Hinglish or English on Linux and Android.**
 
-Open-source, local-first voice dictation for **Linux** and **Android** with first-class **English, Hindi (Devanagari), and Hinglish (Romanized)** support.
+![Mitthu converting कल meeting है। to kal meeting hai.](assets/preview.png)
 
-- **Linux desktop:** Tap Right Ctrl to start or stop recording. Shows a floating preview, transcribes locally with `whisper.cpp` (or optional BYOK cloud providers), and pastes back into the focused window (`mitthu-focusd` tracks focus via AT-SPI). Optional RODE Wireless GO II trigger.
-- **Android (beta):** Floating Accessibility voice bubble for Android 12+ with zero `INTERNET` permission. Download the signed APK from [Releases](https://github.com/Farvigo/Mitthu/releases) and see [platforms/android/README.md](platforms/android/README.md) for setup.
-- **Windows:** Early prototype in [platforms/windows/](platforms/windows/README.md) (in progress separately).
+[Android beta download](https://github.com/Farvigo/Mitthu/releases/tag/v0.11.0-beta) · [First dictation](docs/first-run.md) · [Linux setup](#requirements) · [Privacy](PRIVACY.md) · [Contribute](CONTRIBUTING.md)
+
+Speak Hindi and choose Devanagari or Roman letters. For example, Mitthu writes `कल meeting है।` as `kal meeting hai.` in Hinglish mode. This is a script conversion example. Actual speech recognition depends on your device and language packs.
+
+| Platform | How it works |
+| --- | --- |
+| Android 12+ beta | Tap the floating parrot and speak. Uses Android’s on-device recognizer and Accessibility for paste. The APK has no Internet permission. |
+| Linux | Tap Right Ctrl to start and stop. Local whisper.cpp requires separate installation and model files. Cloud engines are optional. |
+| Windows | [Experimental prototype](platforms/windows/README.md). No supported release yet. |
+
+**Before using private text**, review [permissions and storage](PRIVACY.md). Android paste replaces the clipboard. Linux hotkey access can expose keyboard events. Try a blank note first.
+
+## Try the writing step
+
+In a checkout of this branch, run the following with Python 3. No microphone, models or account required.
+
+```sh
+python3 -B scripts/try-hinglish.py 'कल meeting है।'
+# kal meeting hai.
+```
 
 ## Requirements
 
